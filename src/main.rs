@@ -1,0 +1,222 @@
+mod fetch;
+mod github;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("ghfetch only supports Windows and Linux");
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const HELP: &str = "\
+ghfetch - lightweight parallel downloader for GitHub release assets
+
+USAGE:
+    ghfetch <target> [options]
+
+TARGET:
+    owner/repo                     newest release of the repository
+    owner/repo@tag                 release by tag name
+    <release asset url>            download a url directly
+
+OPTIONS:
+    -o, --output <path>            output file or directory (default: asset name)
+    -j, --jobs <n>                 parallel connections (default: 16)
+    -a, --asset <keyword>          pick asset whose name contains keyword
+    -l, --list                     list assets of the release and exit
+    -m, --mirror                   force mirror mode, skip direct connection
+    -e, --edge <ip>                pin the cdn edge ip instead of auto-probing
+    -q, --quiet                    suppress progress output
+    -h, --help                     show this help
+
+ENVIRONMENT:
+    GITHUB_TOKEN                   raises the api quota from 60 to 5000 per hour
+
+NOTES:
+    direct connection is tried first; if it fails, public mirrors are used automatically.
+    note that github release downloads are throttled per connection, so -j is what
+    actually gives you speed.
+
+EXAMPLES:
+    ghfetch BurntSushi/ripgrep
+    ghfetch BurntSushi/ripgrep@14.1.1 -a windows
+    ghfetch git-for-windows/git -a 64-bit -o D:\\setup -j 32
+    ghfetch https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip
+";
+
+struct Opt {
+    target: String,
+    output: Option<PathBuf>,
+    jobs: u64,
+    asset: Option<String>,
+    list: bool,
+    mirror: bool,
+    quiet: bool,
+    edge: Option<std::net::IpAddr>,
+}
+
+impl Opt {
+    fn parse(args: &[String]) -> Result<Opt, String> {
+        let mut target: Option<String> = None;
+        let mut output: Option<PathBuf> = None;
+        let mut jobs = 16u64;
+        let mut asset: Option<String> = None;
+        let mut list = false;
+        let mut mirror = false;
+        let mut quiet = false;
+        let mut edge: Option<std::net::IpAddr> = None;
+        let mut i = 0usize;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            match arg {
+                "-h" | "--help" => {
+                    print!("{}", HELP);
+                    std::process::exit(0);
+                }
+                "-o" | "--output" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| "missing value for --output".to_string())?;
+                    output = Some(PathBuf::from(v));
+                }
+                "-j" | "--jobs" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| "missing value for --jobs".to_string())?;
+                    jobs = v.parse::<u64>().map_err(|_| format!("invalid --jobs value: {}", v))?;
+                    if jobs == 0 {
+                        return Err("--jobs must be at least 1".to_string());
+                    }
+                }
+                "-a" | "--asset" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| "missing value for --asset".to_string())?;
+                    asset = Some(v.clone());
+                }
+                "-l" | "--list" => list = true,
+                "-m" | "--mirror" => mirror = true,
+                "-e" | "--edge" => {
+                    i += 1;
+                    let v = args.get(i).ok_or_else(|| "missing value for --edge".to_string())?;
+                    edge = Some(
+                        v.parse::<std::net::IpAddr>()
+                            .map_err(|_| format!("invalid --edge ip: {}", v))?,
+                    );
+                }
+                "-q" | "--quiet" => quiet = true,
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown option: {} (see --help)", other));
+                }
+                other => {
+                    if target.is_some() {
+                        return Err(format!("unexpected extra argument: {}", other));
+                    }
+                    target = Some(other.to_string());
+                }
+            }
+            i += 1;
+        }
+        match target {
+            Some(target) => Ok(Opt { target, output, jobs, asset, list, mirror, quiet, edge }),
+            None => Err("no target given (see --help)".to_string()),
+        }
+    }
+}
+
+fn human(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{} {}", n, UNITS[0])
+    } else {
+        format!("{:.2} {}", value, UNITS[idx])
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let opt = Opt::parse(args)?;
+
+    if opt.target.starts_with("http://") || opt.target.starts_with("https://") {
+        let out = opt.output.unwrap_or_else(|| PathBuf::from("."));
+        return fetch::install(&opt.target, &out, opt.jobs, opt.mirror, !opt.quiet, opt.edge);
+    }
+
+    let (tag, assets) = github::resolve(&opt.target)?;
+    if assets.is_empty() {
+        return Err(format!("release {} has no assets", tag));
+    }
+    if opt.list {
+        println!("release {}", tag);
+        for a in &assets {
+            println!("  {:>10}  {}", human(a.size), a.name);
+        }
+        return Ok(());
+    }
+
+    let chosen = github::pick(&assets, opt.asset.as_deref())?;
+    if !opt.quiet {
+        println!("release {} -> {} ({})", tag, chosen.name, human(chosen.size));
+    }
+    let out = match opt.output {
+        Some(p) => {
+            if p.is_dir() {
+                p.join(&chosen.name)
+            } else {
+                p
+            }
+        }
+        None => PathBuf::from(&chosen.name),
+    };
+    fetch::install(&chosen.url, &out, opt.jobs, opt.mirror, !opt.quiet, opt.edge)
+}
+
+#[cfg(windows)]
+fn attached_consoles() -> u32 {
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut buf = [0u32; 8];
+    unsafe { GetConsoleProcessList(buf.as_mut_ptr(), 8) }
+}
+
+#[cfg(not(windows))]
+fn attached_consoles() -> u32 {
+    2
+}
+
+fn launched_by_double_click() -> bool {
+    attached_consoles() <= 1
+}
+
+fn hold_window() {
+    if launched_by_double_click() {
+        println!();
+        println!("press Enter to exit");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print!("{}", HELP);
+        println!("tip: run this from a terminal, or drag a release url onto the exe");
+        hold_window();
+        return ExitCode::SUCCESS;
+    }
+    match run(&args) {
+        Ok(()) => {
+            hold_window();
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            hold_window();
+            ExitCode::FAILURE
+        }
+    }
+}

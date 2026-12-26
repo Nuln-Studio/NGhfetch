@@ -1,0 +1,552 @@
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const MIRRORS: &[&str] = &["https://gh-proxy.com/", "https://ghfast.top/"];
+
+const MIN_SEGMENT: u64 = 128 * 1024;
+
+const CDN_SUFFIX: &str = "githubusercontent.com";
+
+const CDN_EDGE_IPS: [&str; 4] = [
+    "185.199.108.133",
+    "185.199.109.133",
+    "185.199.110.133",
+    "185.199.111.133",
+];
+
+struct PinResolver {
+    host: String,
+    ip: IpAddr,
+}
+
+impl ureq::Resolver for PinResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        let (h, port) = match netloc.rsplit_once(':') {
+            Some((h, p)) => (h, p.trim_end_matches(']').parse::<u16>().unwrap_or(443)),
+            None => (netloc, 443),
+        };
+        if h.eq_ignore_ascii_case(&self.host) {
+            Ok(vec![SocketAddr::new(self.ip, port)])
+        } else {
+            netloc.to_socket_addrs().map(|it| it.collect())
+        }
+    }
+}
+
+fn host_of(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let host = rest.split('/').next().unwrap_or("");
+    match host.rsplit_once(':') {
+        Some((h, _)) => h.to_string(),
+        None => host.to_string(),
+    }
+}
+
+fn client_to(host: &str, ip: IpAddr, redirects: u32, read_timeout: u64) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .resolver(PinResolver {
+            host: host.to_string(),
+            ip,
+        })
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(read_timeout))
+        .redirects(redirects)
+        .user_agent(UA);
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        builder = builder.tls_connector(Arc::new(tls));
+    }
+    builder.build()
+}
+
+fn score_ip(host: &str, url: &str, ip: IpAddr) -> Option<f64> {
+    let agent = client_to(host, ip, 0, 3);
+    let started = Instant::now();
+    let resp = agent
+        .get(url)
+        .set("Accept-Encoding", "identity")
+        .set("Range", "bytes=0-131071")
+        .call()
+        .ok()?;
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut got = 0usize;
+    while got < 128 * 1024 {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => break,
+        }
+    }
+    let dt = started.elapsed().as_secs_f64();
+    if got < 32 * 1024 || dt <= 0.0 {
+        return None;
+    }
+    Some(got as f64 / dt)
+}
+
+fn pick_fastest(host: &str, url: &str, show: bool) -> Option<IpAddr> {
+    let mut cands: Vec<IpAddr> = Vec::new();
+    if let Ok(addrs) = (host, 443u16).to_socket_addrs() {
+        for a in addrs {
+            if !cands.contains(&a.ip()) {
+                cands.push(a.ip());
+            }
+        }
+    }
+    for s in CDN_EDGE_IPS {
+        if let Ok(ip) = s.parse::<IpAddr>() {
+            if !cands.contains(&ip) {
+                cands.push(ip);
+            }
+        }
+    }
+    let fallback = cands.first().copied();
+
+    let mut best: Option<(IpAddr, f64)> = None;
+    for ip in &cands {
+        let score = score_ip(host, url, *ip);
+        if show {
+            match score {
+                Some(s) => eprintln!("  edge {:<16} {}/s", ip.to_string(), human(s as u64)),
+                None => eprintln!("  edge {:<16} unreachable", ip.to_string()),
+            }
+        }
+        if let Some(speed) = score {
+            if best.map(|(_, b)| speed > b).unwrap_or(true) {
+                best = Some((*ip, speed));
+            }
+        }
+    }
+    best.map(|(ip, _)| ip).or(fallback)
+}
+
+struct Target {
+    url: String,
+    total: u64,
+    name: String,
+    ranged: bool,
+}
+
+pub(crate) fn client(redirects: u32, read_timeout: u64) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(read_timeout))
+        .redirects(redirects)
+        .user_agent(UA);
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        builder = builder.tls_connector(Arc::new(tls));
+    }
+    builder.build()
+}
+
+fn join_url(base: &str, loc: &str) -> String {
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.to_string();
+    }
+    let scheme_end = match base.find("://") {
+        Some(p) => p + 3,
+        None => return loc.to_string(),
+    };
+    let host_end = base[scheme_end..]
+        .find('/')
+        .map(|p| scheme_end + p)
+        .unwrap_or(base.len());
+    if loc.starts_with('/') {
+        return format!("{}{}", &base[..host_end], loc);
+    }
+    match base.rfind('/') {
+        Some(p) if p >= host_end => format!("{}/{}", &base[..p], loc),
+        _ => format!("{}{}", &base[..host_end], loc),
+    }
+}
+
+fn filename(cd: Option<&str>, url: &str) -> String {
+    if let Some(cd) = cd {
+        for key in ["filename*=UTF-8''", "filename*=", "filename="] {
+            if let Some(pos) = cd.find(key) {
+                let rest = &cd[pos + key.len()..];
+                let raw = rest.split(';').next().unwrap_or("").trim();
+                let name = raw.trim_matches('"').trim();
+                if !name.is_empty() {
+                    return name.replace("%20", " ");
+                }
+            }
+        }
+    }
+    let bare = url.split('?').next().unwrap_or(url);
+    let last = bare.rsplit('/').next().unwrap_or("");
+    if last.is_empty() {
+        "download.bin".to_string()
+    } else {
+        last.to_string()
+    }
+}
+
+fn probe_once(url: &str) -> Result<Target, String> {
+    let agent = client(0, 20);
+    let mut cur = url.to_string();
+    for _ in 0..10 {
+        let resp = match agent
+            .get(&cur)
+            .set("Accept-Encoding", "identity")
+            .set("Range", "bytes=0-0")
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) if (300..=399).contains(&code) => r,
+            Err(ureq::Error::Status(403, _)) => {
+                return Err("http 403, the entry point is rate limited; wait a moment or lower -j".to_string())
+            }
+            Err(ureq::Error::Status(429, _)) => {
+                return Err("http 429, too many requests; wait a moment or lower -j".to_string())
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        if let Some(loc) = resp.header("location") {
+            cur = join_url(&cur, loc);
+            continue;
+        }
+        let ranged = resp.status() == 206;
+        let total = resp
+            .header("content-range")
+            .and_then(|v| v.rsplit('/').next())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .or_else(|| resp.header("content-length").and_then(|v| v.trim().parse().ok()))
+            .ok_or_else(|| format!("unknown content length at {}", cur))?;
+        let name = filename(resp.header("content-disposition"), &cur);
+        return Ok(Target { url: cur, total, name, ranged });
+    }
+    Err("too many redirects".to_string())
+}
+
+fn probe(url: &str) -> Result<Target, String> {
+    let mut last = String::new();
+    for attempt in 0..2u64 {
+        match probe_once(url) {
+            Ok(t) => return Ok(t),
+            Err(e) => {
+                last = e;
+                if attempt < 1 {
+                    thread::sleep(Duration::from_millis(700));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn split(total: u64, jobs: u64) -> Vec<(u64, u64)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let by_size = (total / MIN_SEGMENT).max(1);
+    let n = by_size.max(1).min(jobs.max(1));
+    let chunk = (total + n - 1) / n;
+    let mut out = Vec::new();
+    let mut start = 0u64;
+    while start < total {
+        let end = (start + chunk - 1).min(total - 1);
+        out.push((start, end));
+        start = end + 1;
+    }
+    out
+}
+
+fn part_path(base: &Path, index: usize) -> PathBuf {
+    PathBuf::from(format!("{}.ghp{}", base.display(), index))
+}
+
+fn download_part(
+    agent: &ureq::Agent,
+    url: &str,
+    start: u64,
+    end: u64,
+    path: &Path,
+    counter: &AtomicU64,
+) -> Result<(), String> {
+    let want = end - start + 1;
+    let initial = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).min(want);
+    counter.fetch_add(initial, Ordering::Relaxed);
+    if initial >= want {
+        return Ok(());
+    }
+    let mut last_err = String::new();
+    for attempt in 0..3u64 {
+        let have = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).min(want);
+        if have >= want {
+            return Ok(());
+        }
+        let from = start + have;
+        let resp = match agent
+            .get(url)
+            .set("Accept-Encoding", "identity")
+            .set("Range", &format!("bytes={}-{}", from, end))
+            .call()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                thread::sleep(Duration::from_millis(400 * (attempt + 1)));
+                continue;
+            }
+        };
+        let status = resp.status();
+        if status == 403 || status == 429 {
+            last_err = format!("http {} (rate limited, wait or lower -j)", status);
+            thread::sleep(Duration::from_millis(1500 * (attempt + 1)));
+            continue;
+        }
+        if status != 206 && status != 200 {
+            last_err = format!("http {}", status);
+            thread::sleep(Duration::from_millis(400 * (attempt + 1)));
+            continue;
+        }
+        let mut file = match OpenOptions::new().create(true).append(true).open(path) {
+            Ok(f) => f,
+            Err(e) => return Err(format!("{}: {}", path.display(), e)),
+        };
+        let mut reader = resp.into_reader();
+        let mut buf = vec![0u8; 128 * 1024];
+        let mut got = have;
+        let mut stream_err: Option<String> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        return Err(format!("{}: {}", path.display(), e));
+                    }
+                    got += n as u64;
+                    counter.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        let _ = file.flush();
+        if got >= want && stream_err.is_none() {
+            return Ok(());
+        }
+        last_err = stream_err.unwrap_or_else(|| format!("incomplete {} of {}", got, want));
+        thread::sleep(Duration::from_millis(400 * (attempt + 1)));
+    }
+    Err(format!("segment {}-{}: {}", start, end, last_err))
+}
+
+fn human(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut idx = 0usize;
+    while value >= 1024.0 && idx + 1 < UNITS.len() {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{} {}", n, UNITS[0])
+    } else {
+        format!("{:.2} {}", value, UNITS[idx])
+    }
+}
+
+use std::io::IsTerminal;
+
+pub fn install(
+    url: &str,
+    out: &Path,
+    jobs: u64,
+    use_mirror: bool,
+    show: bool,
+    forced_edge: Option<IpAddr>,
+) -> Result<(), String> {
+    let show = show && std::io::stderr().is_terminal();
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    if !use_mirror {
+        candidates.push((url.to_string(), false));
+    }
+    for m in MIRRORS {
+        candidates.push((format!("{}{}", m, url), true));
+    }
+    let mut found: Option<Target> = None;
+    let mut last_err = String::new();
+    for (cand, is_mirror) in &candidates {
+        match probe(cand) {
+            Ok(t) => {
+                if *is_mirror && show && !use_mirror {
+                    eprintln!("  direct unreachable, falling back to mirror");
+                }
+                found = Some(t);
+                break;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    let target = found.ok_or_else(|| {
+        format!(
+            "cannot reach the download entry point (direct and all mirrors failed): {}\n  hint: check your network, or wait a moment and retry",
+            last_err
+        )
+    })?;
+    if target.total == 0 {
+        return Err("remote reports zero length".to_string());
+    }
+    let out_path = if out.is_dir() {
+        out.join(&target.name)
+    } else {
+        out.to_path_buf()
+    };
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+        }
+    }
+
+    let dl_host = host_of(&target.url);
+    let best_ip = match forced_edge {
+        Some(ip) => Some(ip),
+        None => {
+            if dl_host.ends_with(CDN_SUFFIX) {
+                pick_fastest(&dl_host, &target.url, show)
+            } else {
+                None
+            }
+        }
+    };
+
+    let segments = if target.ranged {
+        split(target.total, jobs)
+    } else {
+        vec![(0u64, target.total - 1)]
+    };
+    if segments.is_empty() {
+        return Err("nothing to download".to_string());
+    }
+
+    if show {
+        eprintln!(
+            "  {}  {}  {} segment(s)  {}",
+            target.name,
+            human(target.total),
+            segments.len(),
+            if target.ranged { "ranged" } else { "single-stream" }
+        );
+    }
+
+    let counter = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let total = target.total;
+
+    let display = if show {
+        let c = counter.clone();
+        let s = stop.clone();
+        Some(thread::spawn(move || {
+            let mut last_bytes = 0u64;
+            let mut last_tick = Instant::now();
+            loop {
+                thread::sleep(Duration::from_millis(400));
+                if s.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now_bytes = c.load(Ordering::Relaxed);
+                let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f64();
+                let speed = if dt > 0.0 {
+                    (now_bytes.saturating_sub(last_bytes)) as f64 / dt
+                } else {
+                    0.0
+                };
+                last_bytes = now_bytes;
+                last_tick = now;
+                let pct = if total > 0 {
+                    (now_bytes as f64 / total as f64) * 100.0
+                } else {
+                    0.0
+                };
+                eprint!(
+                    "\r  {:>5.1}%  {:>9} / {:<9}  {:>9}/s ",
+                    pct,
+                    human(now_bytes),
+                    human(total),
+                    human(speed as u64)
+                );
+            }
+            eprintln!();
+        }))
+    } else {
+        None
+    };
+
+    let mut handles = Vec::new();
+    for (index, (start, end)) in segments.iter().enumerate() {
+        let u = target.url.clone();
+        let p = part_path(&out_path, index);
+        let c = counter.clone();
+        let (s, e) = (*start, *end);
+        let host = dl_host.clone();
+        handles.push(thread::spawn(move || {
+            let agent = match best_ip {
+                Some(ip) => client_to(&host, ip, 5, 60),
+                None => client(5, 60),
+            };
+            download_part(&agent, &u, s, e, &p, &c)
+        }));
+        if segments.len() > 12 {
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    let mut failure: Option<String> = None;
+    for h in handles {
+        match h.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if failure.is_none() {
+                    failure = Some(e);
+                }
+            }
+            Err(_) => {
+                if failure.is_none() {
+                    failure = Some("worker terminated".to_string());
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    if let Some(d) = display {
+        let _ = d.join();
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+
+    let mut sink = File::create(&out_path).map_err(|e| format!("{}: {}", out_path.display(), e))?;
+    for index in 0..segments.len() {
+        let p = part_path(&out_path, index);
+        let mut src = File::open(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        std::io::copy(&mut src, &mut sink).map_err(|e| format!("merge: {}", e))?;
+        let _ = std::fs::remove_file(&p);
+    }
+    let _ = sink.flush();
+    drop(sink);
+
+    let written = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    if written != target.total {
+        return Err(format!(
+            "size mismatch: got {} expected {}",
+            written, target.total
+        ));
+    }
+    if show {
+        eprintln!("  saved to {}", out_path.display());
+    }
+    Ok(())
+}
