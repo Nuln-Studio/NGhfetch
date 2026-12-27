@@ -146,7 +146,11 @@ fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
 
     if show {
         for (ip, s) in &scored {
-            eprintln!("  edge {:<16} {}/s", ip.to_string(), human(*s as u64));
+            eprintln!(
+                "  edge {:<16} {}/s (1 conn)",
+                ip.to_string(),
+                human(*s as u64)
+            );
         }
         for ip in &unreachable {
             eprintln!("  edge {:<16} unreachable", ip.to_string());
@@ -450,7 +454,8 @@ pub fn install(
     show: bool,
     forced_edge: Option<IpAddr>,
 ) -> Result<(), String> {
-    let show = show && std::io::stderr().is_terminal();
+    let show = show
+        && (std::io::stderr().is_terminal() || std::env::var_os("GHFETCH_SHOW").is_some());
     let mut candidates: Vec<(String, bool)> = Vec::new();
     if !use_mirror {
         candidates.push((url.to_string(), false));
@@ -534,6 +539,7 @@ pub fn install(
         Some(thread::spawn(move || {
             let mut last_bytes = 0u64;
             let mut last_tick = Instant::now();
+            let mut smooth = 0.0f64;
             loop {
                 thread::sleep(Duration::from_millis(120));
                 if s.load(Ordering::Relaxed) {
@@ -541,12 +547,22 @@ pub fn install(
                 }
                 let now_bytes = c.load(Ordering::Relaxed);
                 let now = Instant::now();
+                if now_bytes == 0 {
+                    last_tick = now;
+                    continue;
+                }
+                if now_bytes == last_bytes {
+                    continue;
+                }
                 let dt = now.duration_since(last_tick).as_secs_f64();
-                let speed = if dt > 0.0 {
-                    (now_bytes.saturating_sub(last_bytes)) as f64 / dt
-                } else {
-                    0.0
-                };
+                if dt > 0.0 {
+                    let instant = (now_bytes.saturating_sub(last_bytes)) as f64 / dt;
+                    smooth = if smooth <= 0.0 {
+                        instant
+                    } else {
+                        smooth * 0.6 + instant * 0.4
+                    };
+                }
                 last_bytes = now_bytes;
                 last_tick = now;
                 let pct = if total > 0 {
@@ -554,7 +570,7 @@ pub fn install(
                 } else {
                     0.0
                 };
-                print_bar(pct, now_bytes, total, speed as u64);
+                print_bar(pct, now_bytes, total, smooth as u64);
             }
         }))
     } else {
@@ -606,7 +622,13 @@ pub fn install(
         } else {
             100.0
         };
-        print_bar(pct, done, total, avg as u64);
+        eprint!(
+            "\r  {:>5.1}%  {:>10} / {:<10}  avg {:>8}/s        ",
+            pct,
+            human(done),
+            human(total),
+            human(avg as u64)
+        );
         eprintln!();
     }
     if let Some(e) = failure {
