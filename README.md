@@ -20,8 +20,8 @@
 >
 > [GitHub Releases](https://github.com/Nuln-Studio/NGhfetch/releases/latest) 取对应平台的压缩包，解压即用、无需安装；GitHub 打不开就换 [Gitee 镜像](https://gitee.com/nuln-studio/NGhfetch)（发行版尚未同步，需要自己编译）。
 >
-> [![下载 Windows](https://img.shields.io/badge/下载-Windows%20x86__64-2ea44f.svg?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-windows-x86_64.zip)&emsp;[![下载 Linux](https://img.shields.io/badge/下载-Linux%20x86__64-2ea44f.svg?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-linux-x86_64.tar.gz)
-
+> [![手动下载 Windows](https://img.shields.io/badge/下载-Windows%20x86__64-2ea44f.svg?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-windows-x86_64.zip)&emsp;[![手动下载 Linux](https://img.shields.io/badge/下载-Linux%20x86__64-2ea44f.svg?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-linux-x86_64.tar.gz)
+>`命令安装见下一节`
 ## 安装
 
 一条命令装好，装完直接敲 `ghfetch`。脚本会自动挑平台产物、下载、校验 SHA256，失败就中止。
