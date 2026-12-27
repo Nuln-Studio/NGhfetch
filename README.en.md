@@ -20,7 +20,8 @@
 >
 > Grab the archive for your platform from [GitHub Releases](https://github.com/Nuln-Studio/NGhfetch/releases/latest) — unzip and run, nothing to install. If GitHub is blocked, use the [Gitee mirror](https://gitee.com/nuln-studio/NGhfetch) (releases are not synced there yet, so you would have to build it yourself).
 >
-> [![Download Windows](https://img.shields.io/badge/download-Windows%20x86__64-2ea44f.svg?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-windows-x86_64.zip)&emsp;[![Download Linux](https://img.shields.io/badge/download-Linux%20x86__64-2ea44f.svg?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-linux-x86_64.tar.gz)
+> [![Manual download Windows](https://img.shields.io/badge/download-Windows%20x86__64-2ea44f.svg?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-windows-x86_64.zip)&emsp;[![Manual download Linux](https://img.shields.io/badge/download-Linux%20x86__64-2ea44f.svg?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-linux-x86_64.tar.gz)
+>`Install via command in the next section`
 
 ## Install
 
