@@ -33,7 +33,7 @@ fn split_spec(spec: &str) -> Result<(String, Option<String>), String> {
     Ok((repo, tag))
 }
 
-pub fn resolve(spec: &str) -> Result<(String, Vec<Asset>), String> {
+pub fn resolve(spec: &str) -> Result<(String, Vec<Asset>), crate::Fail> {
     let (repo, tag) = split_spec(spec)?;
     let url = match tag {
         Some(t) => format!("https://api.github.com/repos/{}/releases/tags/{}", repo, t),
@@ -50,12 +50,19 @@ pub fn resolve(spec: &str) -> Result<(String, Vec<Asset>), String> {
         }
     }
     let resp = req.call().map_err(|e| match e {
-        ureq::Error::Status(404, _) => format!("release not found for {} (check tag or repo name)", repo),
-        ureq::Error::Status(403, _) => "github api rate limited, set GITHUB_TOKEN to raise the quota".to_string(),
-        other => format!("github api: {}", other),
+        ureq::Error::Status(404, _) => {
+            crate::Fail::notfound(format!("release not found for {} (check tag or repo name)", repo))
+        }
+        ureq::Error::Status(403, _) => {
+            crate::Fail::net("github api rate limited, set GITHUB_TOKEN to raise the quota")
+        }
+        other => crate::Fail::net(format!("github api: {}", other)),
     })?;
-    let body = resp.into_string().map_err(|e| format!("read api body: {}", e))?;
-    let rel: Release = serde_json::from_str(&body).map_err(|e| format!("parse api body: {}", e))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| crate::Fail::net(format!("read api body: {}", e)))?;
+    let rel: Release = serde_json::from_str(&body)
+        .map_err(|e| crate::Fail::net(format!("parse api body: {}", e)))?;
     let assets = rel
         .assets
         .into_iter()
@@ -160,7 +167,7 @@ fn score(name: &str, keyword: Option<&str>) -> i32 {
     s
 }
 
-pub fn pick<'a>(assets: &'a [Asset], keyword: Option<&str>) -> Result<&'a Asset, String> {
+pub fn pick<'a>(assets: &'a [Asset], keyword: Option<&str>) -> Result<&'a Asset, crate::Fail> {
     let mut best: Option<(&Asset, i32)> = None;
     for a in assets {
         let s = score(&a.name, keyword);
@@ -177,9 +184,9 @@ pub fn pick<'a>(assets: &'a [Asset], keyword: Option<&str>) -> Result<&'a Asset,
     }
     match best {
         Some((a, _)) => Ok(a),
-        None => Err(match keyword {
+        None => Err(crate::Fail::notfound(match keyword {
             Some(k) => format!("no asset matches \"{}\", run with --list to inspect", k),
             None => "no suitable asset found, run with --list to inspect".to_string(),
-        }),
+        })),
     }
 }

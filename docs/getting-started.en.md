@@ -217,21 +217,48 @@ ghfetch BurntSushi/ripgrep -e 185.199.109.133
 
 Use it when you already know a fast IP. The tradeoff: **no automatic edge hopping** — if that edge degrades, everything slows with it. Not needed day to day.
 
-### 4.8 `-q, --quiet`
+### 4.8 `-f, --force`
+
+When the output file already exists with a size matching the remote, the download is skipped entirely.
+
+`-f` ignores the local file and downloads again. Use it when you suspect the local copy is corrupt, or when a remote asset was replaced under the same name.
+
+### 4.9 `-q, --quiet`
 
 Silent: no `release -> asset` line, no progress bar, errors only.
 
+Stdout still gets one line with the final path, so it composes with command substitution:
+
 ```bash
-ghfetch BurntSushi/ripgrep -q -o D:\dl
+BIN=$(ghfetch BurntSushi/ripgrep -q -o bin)
 ```
 
-Good for scripts.
+Good for scripts and CI.
 
-### 4.9 `-h, --help`
+### 4.10 Exit codes
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | success | — |
+| `1` | usage or local error | fix the command, check the disk |
+| `2` | network or transfer failure | safe to retry |
+| `3` | release or asset not found | retrying won't help, run `-l` |
+
+In CI this separates "wait and retry" from "the config is wrong":
+
+```bash
+ghfetch owner/repo -q -o dist || {
+  code=$?
+  [ "$code" = 2 ] && echo "network, retrying" && exec ghfetch owner/repo -q -o dist
+  exit "$code"
+}
+```
+
+### 4.11 `-h, --help`
 
 Print help.
 
-### 4.10 Double-click
+### 4.12 Double-click
 
 Double-clicking the exe with no arguments prints help and waits for Enter, so the window doesn't vanish.
 

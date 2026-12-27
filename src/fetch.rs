@@ -453,7 +453,8 @@ pub fn install(
     use_mirror: bool,
     show: bool,
     forced_edge: Option<IpAddr>,
-) -> Result<(), String> {
+    force: bool,
+) -> Result<PathBuf, String> {
     let show = show
         && (std::io::stderr().is_terminal() || std::env::var_os("GHFETCH_SHOW").is_some());
     let mut candidates: Vec<(String, bool)> = Vec::new();
@@ -491,6 +492,19 @@ pub fn install(
     } else {
         out.to_path_buf()
     };
+    if !force {
+        if let Ok(md) = std::fs::metadata(&out_path) {
+            if md.is_file() && md.len() == target.total {
+                if show {
+                    eprintln!(
+                        "  {} already complete, skipping (use --force to re-download)",
+                        out_path.display()
+                    );
+                }
+                return Ok(out_path);
+            }
+        }
+    }
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
@@ -655,5 +669,5 @@ pub fn install(
     if show {
         eprintln!("  saved to {}", out_path.display());
     }
-    Ok(())
+    Ok(out_path)
 }

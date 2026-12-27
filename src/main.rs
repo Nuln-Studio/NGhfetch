@@ -26,7 +26,8 @@ OPTIONS:
     -l, --list                     list assets of the release and exit
     -m, --mirror                   force mirror mode, skip direct connection
     -e, --edge <ip>                pin the cdn edge ip instead of auto-probing
-    -q, --quiet                    suppress progress output
+    -f, --force                    re-download even if the output already exists
+    -q, --quiet                    suppress progress, print only the final path
     -h, --help                     show this help
 
 ENVIRONMENT:
@@ -42,6 +43,12 @@ EXAMPLES:
     ghfetch BurntSushi/ripgrep@14.1.1 -a windows
     ghfetch git-for-windows/git -a 64-bit -o D:\\setup -j 32
     ghfetch https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-pc-windows-msvc.zip
+
+EXIT CODES:
+    0  success
+    1  usage or local error
+    2  network or transfer failure (safe to retry)
+    3  release or asset not found (retrying will not help)
 ";
 
 struct Opt {
@@ -52,6 +59,7 @@ struct Opt {
     list: bool,
     mirror: bool,
     quiet: bool,
+    force: bool,
     edge: Option<std::net::IpAddr>,
 }
 
@@ -64,6 +72,7 @@ impl Opt {
         let mut list = false;
         let mut mirror = false;
         let mut quiet = false;
+        let mut force = false;
         let mut edge: Option<std::net::IpAddr> = None;
         let mut i = 0usize;
         while i < args.len() {
@@ -102,6 +111,7 @@ impl Opt {
                     );
                 }
                 "-q" | "--quiet" => quiet = true,
+                "-f" | "--force" => force = true,
                 other if other.starts_with('-') => {
                     return Err(format!("unknown option: {} (see --help)", other));
                 }
@@ -115,7 +125,7 @@ impl Opt {
             i += 1;
         }
         match target {
-            Some(target) => Ok(Opt { target, output, jobs, asset, list, mirror, quiet, edge }),
+            Some(target) => Ok(Opt { target, output, jobs, asset, list, mirror, quiet, force, edge }),
             None => Err("no target given (see --help)".to_string()),
         }
     }
@@ -136,17 +146,50 @@ fn human(n: u64) -> String {
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+struct Fail {
+    code: u8,
+    msg: String,
+}
+
+impl Fail {
+    fn net(msg: impl Into<String>) -> Fail {
+        Fail { code: 2, msg: msg.into() }
+    }
+    fn notfound(msg: impl Into<String>) -> Fail {
+        Fail { code: 3, msg: msg.into() }
+    }
+}
+
+impl From<String> for Fail {
+    fn from(msg: String) -> Fail {
+        Fail { code: 1, msg }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), Fail> {
     let opt = Opt::parse(args)?;
 
     if opt.target.starts_with("http://") || opt.target.starts_with("https://") {
-        let out = opt.output.unwrap_or_else(|| PathBuf::from("."));
-        return fetch::install(&opt.target, &out, opt.jobs, opt.mirror, !opt.quiet, opt.edge);
+        let out = opt.output.clone().unwrap_or_else(|| PathBuf::from("."));
+        let path = fetch::install(
+            &opt.target,
+            &out,
+            opt.jobs,
+            opt.mirror,
+            !opt.quiet,
+            opt.edge,
+            opt.force,
+        )
+        .map_err(Fail::net)?;
+        if opt.quiet {
+            println!("{}", path.display());
+        }
+        return Ok(());
     }
 
     let (tag, assets) = github::resolve(&opt.target)?;
     if assets.is_empty() {
-        return Err(format!("release {} has no assets", tag));
+        return Err(Fail::notfound(format!("release {} has no assets", tag)));
     }
     if opt.list {
         println!("release {}", tag);
@@ -160,17 +203,30 @@ fn run(args: &[String]) -> Result<(), String> {
     if !opt.quiet {
         println!("release {} -> {} ({})", tag, chosen.name, human(chosen.size));
     }
-    let out = match opt.output {
+    let out = match &opt.output {
         Some(p) => {
             if p.is_dir() {
                 p.join(&chosen.name)
             } else {
-                p
+                p.clone()
             }
         }
         None => PathBuf::from(&chosen.name),
     };
-    fetch::install(&chosen.url, &out, opt.jobs, opt.mirror, !opt.quiet, opt.edge)
+    let path = fetch::install(
+        &chosen.url,
+        &out,
+        opt.jobs,
+        opt.mirror,
+        !opt.quiet,
+        opt.edge,
+        opt.force,
+    )
+    .map_err(Fail::net)?;
+    if opt.quiet {
+        println!("{}", path.display());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -214,9 +270,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("error: {}", e);
+            eprintln!("error: {}", e.msg);
             hold_window();
-            ExitCode::FAILURE
+            ExitCode::from(e.code)
         }
     }
 }

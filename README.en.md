@@ -120,11 +120,20 @@ ghfetch https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-1
 | `-l, --list`      | List assets without downloading |
 | `-m, --mirror`    | Force public mirrors, skip direct |
 | `-e, --edge <ip>` | Pin a CDN edge IP, skip auto-probing |
-| `-q, --quiet`     | Suppress progress output |
+| `-f, --force`     | Re-download even if the output already exists |
+| `-q, --quiet`     | No progress; print only the final path on stdout |
 
 Set `GITHUB_TOKEN` to raise the API quota from 60 to 5000 requests per hour.
 
 Progress is shown only on a terminal by default; when redirecting to a log or piping, set `GHFETCH_SHOW=1` to keep it.
+
+Exit codes: `0` success, `1` usage or local error, `2` network or transfer failure (retryable), `3` release or asset not found (retrying will not help).
+
+If the target file already exists with a matching size, the download is skipped; add `-f` to force it. `-q` prints a bare path, so it composes with command substitution:
+
+```bash
+BIN=$(ghfetch BurntSushi/ripgrep -o bin -q)
+```
 
 **Direct first, automatic fallback.** Without `-m`, it tries direct first and only falls back to public mirrors in order when that fails — no manual switching.
 
