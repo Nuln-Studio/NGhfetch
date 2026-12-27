@@ -191,11 +191,11 @@ GitHub 的 Release 资产由 `githubusercontent.com` 的多个边缘节点提供
 
 
 
-1. **操作系统**：命中当前平台 +60，命中其他平台 −200（只在 Windows / Linux 之间匹配，macOS 产物一律排除）
+1. **操作系统**：命中当前平台 +60，命中其他平台 −200。判定顺序是「先排除异平台、再计本平台」——因为 `windows-gnu` 这类名字同时含 `gnu`，早期版本拿裸 `gnu` 当 Linux 关键词，在 Linux 上会误选成 Windows 包
 
 2. **架构**：命中当前架构 +40，命中其他架构 −80
 
-3. **工具链**：`msvc` +20，`static`/`portable` +8，压缩包格式 +4 至 +12
+3. **工具链与格式**：`msvc` +20，`static`/`portable` +8，Linux 上 `musl` 再 +6（静态链接，不依赖宿主机 glibc）。压缩包偏好随平台反转：Windows 上 `.zip` +12、`.tar.gz` +4；Linux 上 `.tar.gz` +12、`.zip` +2
 
 `-a` 关键字是**过滤器**而非满分项，过滤后仍按上述规则排序，所以 `-a windows` 在 x86\_64 机器上会正确挑中 `x86_64-pc-windows-msvc` 而不是 `aarch64`。
 

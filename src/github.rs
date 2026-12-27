@@ -65,22 +65,22 @@ pub fn resolve(spec: &str) -> Result<(String, Vec<Asset>), String> {
 }
 
 fn os_score(n: &str) -> i32 {
-    let win = n.contains("windows") || n.contains("win64") || n.contains("win32") || n.contains("win-");
+    let win = n.contains("windows") || n.contains("win64") || n.contains("win32") || n.contains("win-") || n.contains("mingw") || n.contains("msvc");
     let mac = n.contains("darwin") || n.contains("macos") || n.contains("apple") || n.contains("osx");
-    let linux = n.contains("linux") || n.contains("musl") || n.contains("gnu") || n.contains("deb") || n.contains("rpm");
+    let linux = n.contains("linux") || n.contains("musl") || n.contains("deb") || n.contains("rpm") || n.contains("appimage");
     if cfg!(windows) {
-        if win {
-            60
-        } else if mac || linux {
+        if mac || linux {
             -200
+        } else if win {
+            60
         } else {
             0
         }
     } else if cfg!(target_os = "linux") {
-        if linux {
-            60
-        } else if win || mac {
+        if win || mac {
             -200
+        } else if linux {
+            60
         } else {
             0
         }
@@ -143,15 +143,19 @@ fn score(name: &str, keyword: Option<&str>) -> i32 {
     if n.contains("static") || n.contains("portable") {
         s += 8;
     }
+    if cfg!(target_os = "linux") && n.contains("musl") {
+        s += 6;
+    }
     if n.contains("setup") || n.contains("installer") {
         s += 5;
     }
+    let prefer_tar = cfg!(target_os = "linux");
     if n.ends_with(".zip") {
-        s += 12;
+        s += if prefer_tar { 2 } else { 12 };
+    } else if n.ends_with(".tar.gz") || n.ends_with(".tar.xz") || n.ends_with(".tgz") {
+        s += if prefer_tar { 12 } else { 4 };
     } else if n.ends_with(".exe") || n.ends_with(".msi") || n.ends_with(".7z") {
         s += 10;
-    } else if n.ends_with(".tar.gz") || n.ends_with(".tar.xz") || n.ends_with(".tgz") {
-        s += 4;
     }
     s
 }
