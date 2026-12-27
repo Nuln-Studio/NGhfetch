@@ -5,8 +5,17 @@ mod github;
 compile_error!("ghfetch only supports Windows and Linux");
 
 use std::env;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+const BANNER: &str = r#"
+  __ _  _      __         _          _
+ / _` || |__  / _|   ___ | |_   ___ | |__
+| (_| || '_ \ | |_  / _ \| __| / __|| '_ \
+ \__, || | | ||  _||  __/| |_ | (__ | | | |
+ |___/ |_| |_||_|   \___| \__| \___||_| |_|
+"#;
 
 const HELP: &str = "\
 ghfetch - lightweight parallel downloader for GitHub release assets
@@ -168,6 +177,11 @@ impl From<String> for Fail {
 
 fn run(args: &[String]) -> Result<(), Fail> {
     let opt = Opt::parse(args)?;
+    let show = !opt.quiet
+        && (std::io::stderr().is_terminal() || std::env::var_os("GHFETCH_SHOW").is_some());
+    if show && !opt.list {
+        eprintln!("{}", BANNER);
+    }
 
     if opt.target.starts_with("http://") || opt.target.starts_with("https://") {
         let out = opt.output.clone().unwrap_or_else(|| PathBuf::from("."));

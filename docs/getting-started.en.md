@@ -225,7 +225,7 @@ When the output file already exists with a size matching the remote, the downloa
 
 ### 4.9 `-q, --quiet`
 
-Silent: no `release -> asset` line, no progress bar, errors only.
+Silent: no `release -> asset` line, no progress bar, no ASCII banner, errors only.
 
 Stdout still gets one line with the final path, so it composes with command substitution:
 
