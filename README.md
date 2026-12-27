@@ -1,6 +1,10 @@
 # NGhfetch
 
+> [English](README.en.md)
+
 GitHub Release 资产的并行下载器。单文件 **0.53 MB**，零系统改动，不需要代理、证书、hosts 或驱动。
+
+第一次用先看 [操作指南](docs/操作指南.md)：安装、参数、配方、排错都在里面。
 
 ## 平台支持
 
@@ -102,12 +106,15 @@ git push origin v0.1.0
 
 ## 用法
 
-
+**最小可用示例**——一条命令，自动查最新 release、挑当前平台和架构的包、16 连接下到当前目录：
 
 ```
-# 最新版，自动挑当前平台和架构的资产
 ghfetch BurntSushi/ripgrep
+```
 
+其余常用组合：
+
+```
 # 指定 tag
 ghfetch BurntSushi/ripgrep@14.1.1
 
