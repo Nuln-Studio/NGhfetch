@@ -129,6 +129,8 @@ Progress is shown only on a terminal by default; when redirecting to a log or pi
 
 In an interactive run it clears the screen and then prints the project name as ASCII art — both on stderr, on a terminal only, and never with `-q` or `-l`. Set `GHFETCH_NO_CLEAR=1` to keep the screen intact.
 
+Both the banner and the progress bar use block glyphs (`░ █ ▀ ━`), written through `WriteConsoleW` on Windows so the console code page cannot mangle them. If your terminal renders blocks double-width and the layout breaks, set `GHFETCH_ASCII=1` to swap in a plain ASCII banner and a `#` bar.
+
 Exit codes: `0` success, `1` usage or local error, `2` network or transfer failure (retryable), `3` release or asset not found (retrying will not help).
 
 If the target file already exists with a matching size, the download is skipped; add `-f` to force it. `-q` prints a bare path, so it composes with command substitution:

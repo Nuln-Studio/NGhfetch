@@ -13,12 +13,26 @@ use std::sync::atomic::AtomicBool;
 pub(crate) static ANSI: AtomicBool = AtomicBool::new(false);
 
 const BANNER: &str = r#"
+░█▀▀░█░█░█▀▀░█▀▀░▀█▀░█▀▀░█░█
+░█░█░█▀█░█▀▀░█▀▀░░█░░█░░░█▀█
+░▀▀▀░▀░▀░▀░░░▀▀▀░░▀░░▀▀▀░▀░▀
+"#;
+
+const BANNER_PLAIN: &str = r#"
   ____   _   _   _____   _____   _____    ____   _   _
  / ___| | | | | |  ___| | ____| |_   _|  / ___| | | | |
 | |  _  | |_| | | |_    |  _|     | |   | |     | |_| |
 | |_| | |  _  | |  _|   | |___    | |   | |___  |  _  |
  \____| |_| |_| |_|     |_____|   |_|    \____| |_| |_|
 "#;
+
+fn banner() -> &'static str {
+    if std::env::var_os("GHFETCH_ASCII").is_some() {
+        BANNER_PLAIN
+    } else {
+        BANNER
+    }
+}
 
 const HELP: &str = "\
 ghfetch - lightweight parallel downloader for GitHub release assets
@@ -204,6 +218,40 @@ pub(crate) fn vt_ready() -> bool {
     true
 }
 
+#[cfg(windows)]
+pub(crate) fn err_out(s: &str) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe extern "system" {
+        fn WriteConsoleW(
+            handle: *mut std::ffi::c_void,
+            buf: *const u16,
+            len: u32,
+            written: *mut u32,
+            reserved: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let handle = std::io::stderr().as_raw_handle() as *mut std::ffi::c_void;
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    let mut written = 0u32;
+    let ok = unsafe {
+        WriteConsoleW(
+            handle,
+            wide.as_ptr(),
+            wide.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        eprint!("{}", s);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn err_out(s: &str) {
+    eprint!("{}", s);
+}
+
 fn clear_screen() {
     if std::env::var_os("GHFETCH_NO_CLEAR").is_some() {
         return;
@@ -221,7 +269,7 @@ fn run(args: &[String]) -> Result<(), Fail> {
         if ansi {
             clear_screen();
         }
-        eprintln!("{}", BANNER);
+        err_out(&format!("{}\n", banner()));
     }
 
     if opt.target.starts_with("http://") || opt.target.starts_with("https://") {

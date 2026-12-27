@@ -458,7 +458,7 @@ fn ascii_bar() -> bool {
 }
 
 fn print_bar(pct: f64, done: u64, total: u64, speed: u64) {
-    let line = format!(
+    let body = format!(
         "  {} {} {:>9}/s eta {}",
         bar_of(pct, ascii_bar()),
         pair_of(done, total),
@@ -466,9 +466,9 @@ fn print_bar(pct: f64, done: u64, total: u64, speed: u64) {
         eta_of(done, total, speed)
     );
     if ascii_bar() {
-        eprint!("\r{:<86}", line);
+        crate::err_out(&format!("\r{:<86}", body));
     } else {
-        eprint!("\r{}\x1b[K", line);
+        crate::err_out(&format!("\r{}\x1b[K", body));
     }
 }
 
@@ -682,13 +682,17 @@ pub fn install(
         } else {
             100.0
         };
-        eprint!(
-            "\r  {} {} avg {:>9}/s",
+        let body = format!(
+            "  {} {} avg {:>9}/s",
             bar_of(pct, ascii_bar()),
             pair_of(done, total),
             human(avg as u64)
         );
-        eprintln!();
+        if ascii_bar() {
+            crate::err_out(&format!("\r{:<86}\n", body));
+        } else {
+            crate::err_out(&format!("\r{}\x1b[K\n", body));
+        }
     }
     if let Some(e) = failure {
         return Err(e);
