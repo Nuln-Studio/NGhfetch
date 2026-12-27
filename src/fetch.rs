@@ -419,10 +419,23 @@ fn download_part(
     Err(format!("segment {}-{}: {}", start, end, last_err))
 }
 
+fn bar_of(pct: f64) -> String {
+    const WIDTH: usize = 24;
+    let filled = (((pct / 100.0) * WIDTH as f64).round() as usize).min(WIDTH);
+    let mut s = String::with_capacity(WIDTH + 2);
+    s.push('[');
+    for i in 0..WIDTH {
+        s.push(if i < filled { '#' } else { '-' });
+    }
+    s.push(']');
+    s
+}
+
 fn print_bar(pct: f64, done: u64, total: u64, speed: u64) {
     eprint!(
-        "\r  {:>5.1}%  {:>10} / {:<10}  {:>10}/s        ",
+        "\r  {:>5.1}%  {}  {:>9} / {:<9}  {:>9}/s",
         pct,
+        bar_of(pct),
         human(done),
         human(total),
         human(speed)
@@ -547,6 +560,9 @@ pub fn install(
     let total = target.total;
 
     let run_started = Instant::now();
+    if show {
+        print_bar(0.0, 0, total, 0);
+    }
     let display = if show {
         let c = counter.clone();
         let s = stop.clone();
@@ -555,7 +571,7 @@ pub fn install(
             let mut last_tick = Instant::now();
             let mut smooth = 0.0f64;
             loop {
-                thread::sleep(Duration::from_millis(120));
+                thread::sleep(Duration::from_millis(60));
                 if s.load(Ordering::Relaxed) {
                     break;
                 }
@@ -637,8 +653,9 @@ pub fn install(
             100.0
         };
         eprint!(
-            "\r  {:>5.1}%  {:>10} / {:<10}  avg {:>8}/s        ",
+            "\r  {:>5.1}%  {}  {:>9} / {:<9}  avg {:>8}/s",
             pct,
+            bar_of(pct),
             human(done),
             human(total),
             human(avg as u64)

@@ -127,7 +127,7 @@ Set `GITHUB_TOKEN` to raise the API quota from 60 to 5000 requests per hour.
 
 Progress is shown only on a terminal by default; when redirecting to a log or piping, set `GHFETCH_SHOW=1` to keep it.
 
-In an interactive run the project name is printed as ASCII art at the start — on stderr, on a terminal only, and never with `-q` or `-l`.
+In an interactive run it clears the screen and then prints the project name as ASCII art — both on stderr, on a terminal only, and never with `-q` or `-l`. Set `GHFETCH_NO_CLEAR=1` to keep the screen intact.
 
 Exit codes: `0` success, `1` usage or local error, `2` network or transfer failure (retryable), `3` release or asset not found (retrying will not help).
 

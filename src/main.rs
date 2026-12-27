@@ -175,11 +175,47 @@ impl From<String> for Fail {
     }
 }
 
+#[cfg(windows)]
+fn vt_ready() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    unsafe extern "system" {
+        fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
+    }
+    let handle = std::io::stderr().as_raw_handle() as *mut std::ffi::c_void;
+    let mut mode = 0u32;
+    unsafe {
+        if GetConsoleMode(handle, &mut mode) == 0 {
+            return false;
+        }
+        if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
+            return true;
+        }
+        SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn vt_ready() -> bool {
+    true
+}
+
+fn clear_screen() {
+    if std::env::var_os("GHFETCH_NO_CLEAR").is_some() {
+        return;
+    }
+    if vt_ready() {
+        eprint!("\x1b[2J\x1b[3J\x1b[H");
+    }
+}
+
 fn run(args: &[String]) -> Result<(), Fail> {
     let opt = Opt::parse(args)?;
     let show = !opt.quiet
         && (std::io::stderr().is_terminal() || std::env::var_os("GHFETCH_SHOW").is_some());
     if show && !opt.list {
+        clear_screen();
         eprintln!("{}", BANNER);
     }
 
