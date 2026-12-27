@@ -66,19 +66,35 @@ fn client_to(host: &str, ip: IpAddr, redirects: u32, read_timeout: u64) -> ureq:
     builder.build()
 }
 
+fn probe_agent(host: &str, ip: IpAddr) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .resolver(PinResolver {
+            host: host.to_string(),
+            ip,
+        })
+        .timeout_connect(Duration::from_millis(800))
+        .timeout_read(Duration::from_millis(800))
+        .redirects(0)
+        .user_agent(UA);
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        builder = builder.tls_connector(Arc::new(tls));
+    }
+    builder.build()
+}
+
 fn score_ip(host: &str, url: &str, ip: IpAddr) -> Option<f64> {
-    let agent = client_to(host, ip, 0, 3);
-    let started = Instant::now();
+    let agent = probe_agent(host, ip);
     let resp = agent
         .get(url)
         .set("Accept-Encoding", "identity")
-        .set("Range", "bytes=0-131071")
+        .set("Range", "bytes=0-16383")
         .call()
         .ok()?;
+    let started = Instant::now();
     let mut reader = resp.into_reader();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 16 * 1024];
     let mut got = 0usize;
-    while got < 128 * 1024 {
+    while got < 16 * 1024 && started.elapsed() < Duration::from_millis(800) {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => got += n,
@@ -86,13 +102,13 @@ fn score_ip(host: &str, url: &str, ip: IpAddr) -> Option<f64> {
         }
     }
     let dt = started.elapsed().as_secs_f64();
-    if got < 32 * 1024 || dt <= 0.0 {
+    if got < 8 * 1024 || dt <= 0.0 {
         return None;
     }
     Some(got as f64 / dt)
 }
 
-fn pick_fastest(host: &str, url: &str, show: bool) -> Option<IpAddr> {
+fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
     let mut cands: Vec<IpAddr> = Vec::new();
     if let Ok(addrs) = (host, 443u16).to_socket_addrs() {
         for a in addrs {
@@ -108,24 +124,38 @@ fn pick_fastest(host: &str, url: &str, show: bool) -> Option<IpAddr> {
             }
         }
     }
-    let fallback = cands.first().copied();
 
-    let mut best: Option<(IpAddr, f64)> = None;
-    for ip in &cands {
-        let score = score_ip(host, url, *ip);
-        if show {
+    let mut handles = Vec::new();
+    for ip in cands.iter().copied() {
+        let h = host.to_string();
+        let u = url.to_string();
+        handles.push(thread::spawn(move || (ip, score_ip(&h, &u, ip))));
+    }
+
+    let mut scored: Vec<(IpAddr, f64)> = Vec::new();
+    let mut unreachable: Vec<IpAddr> = Vec::new();
+    for h in handles {
+        if let Ok((ip, score)) = h.join() {
             match score {
-                Some(s) => eprintln!("  edge {:<16} {}/s", ip.to_string(), human(s as u64)),
-                None => eprintln!("  edge {:<16} unreachable", ip.to_string()),
-            }
-        }
-        if let Some(speed) = score {
-            if best.map(|(_, b)| speed > b).unwrap_or(true) {
-                best = Some((*ip, speed));
+                Some(s) => scored.push((ip, s)),
+                None => unreachable.push(ip),
             }
         }
     }
-    best.map(|(ip, _)| ip).or(fallback)
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    if show {
+        for (ip, s) in &scored {
+            eprintln!("  edge {:<16} {}/s", ip.to_string(), human(*s as u64));
+        }
+        for ip in &unreachable {
+            eprintln!("  edge {:<16} unreachable", ip.to_string());
+        }
+    }
+
+    let mut out: Vec<IpAddr> = scored.into_iter().map(|(ip, _)| ip).collect();
+    out.extend(unreachable);
+    out
 }
 
 struct Target {
@@ -265,8 +295,9 @@ fn part_path(base: &Path, index: usize) -> PathBuf {
 }
 
 fn download_part(
-    agent: &ureq::Agent,
+    host: &str,
     url: &str,
+    edges: &[IpAddr],
     start: u64,
     end: u64,
     path: &Path,
@@ -284,6 +315,10 @@ fn download_part(
         if have >= want {
             return Ok(());
         }
+        let agent = match edges.get(attempt as usize % edges.len().max(1)) {
+            Some(ip) if !edges.is_empty() => client_to(host, *ip, 5, 60),
+            _ => client(5, 60),
+        };
         let from = start + have;
         let resp = match agent
             .get(url)
@@ -309,6 +344,7 @@ fn download_part(
             thread::sleep(Duration::from_millis(400 * (attempt + 1)));
             continue;
         }
+        let diag = std::env::var_os("GHFETCH_DIAG").is_some();
         let mut file = match OpenOptions::new().create(true).append(true).open(path) {
             Ok(f) => f,
             Err(e) => return Err(format!("{}: {}", path.display(), e)),
@@ -317,6 +353,11 @@ fn download_part(
         let mut buf = vec![0u8; 128 * 1024];
         let mut got = have;
         let mut stream_err: Option<String> = None;
+        let mut reads = 0u64;
+        let started = std::time::Instant::now();
+        let can_hop = edges.len() > 1 && attempt + 1 < 3 && (want - have) > 128 * 1024;
+        let mut mark_bytes = got;
+        let mut mark_time = started;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -325,7 +366,24 @@ fn download_part(
                         return Err(format!("{}: {}", path.display(), e));
                     }
                     got += n as u64;
+                    reads += 1;
                     counter.fetch_add(n as u64, Ordering::Relaxed);
+                    if can_hop && mark_time.elapsed() >= Duration::from_secs(3) {
+                        let secs = mark_time.elapsed().as_secs_f64();
+                        let rate = (got - mark_bytes) as f64 / 1024.0 / secs;
+                        if rate < 60.0 {
+                            if diag {
+                                eprintln!(
+                                    "  seg {}-{}: {:.0} KB/s on edge, hopping",
+                                    start, end, rate
+                                );
+                            }
+                            stream_err = Some(format!("{:.0} KB/s here, hopping edge", rate));
+                            break;
+                        }
+                        mark_bytes = got;
+                        mark_time = std::time::Instant::now();
+                    }
                 }
                 Err(e) => {
                     stream_err = Some(e.to_string());
@@ -334,13 +392,37 @@ fn download_part(
             }
         }
         let _ = file.flush();
-        if got >= want && stream_err.is_none() {
+        drop(file);
+        if diag && reads > 0 {
+            let secs = started.elapsed().as_secs_f64();
+            let bytes = (got - have) as f64;
+            eprintln!(
+                "seg {}-{}: {} reads, avg {:.2} KB/read, {:.2}s, {:.0} KB/s",
+                start,
+                end,
+                reads,
+                bytes / reads as f64 / 1024.0,
+                secs,
+                bytes / 1024.0 / secs
+            );
+        }
+        if got >= want {
             return Ok(());
         }
         last_err = stream_err.unwrap_or_else(|| format!("incomplete {} of {}", got, want));
         thread::sleep(Duration::from_millis(400 * (attempt + 1)));
     }
     Err(format!("segment {}-{}: {}", start, end, last_err))
+}
+
+fn print_bar(pct: f64, done: u64, total: u64, speed: u64) {
+    eprint!(
+        "\r  {:>5.1}%  {:>10} / {:<10}  {:>10}/s        ",
+        pct,
+        human(done),
+        human(total),
+        human(speed)
+    );
 }
 
 fn human(n: u64) -> String {
@@ -411,13 +493,13 @@ pub fn install(
     }
 
     let dl_host = host_of(&target.url);
-    let best_ip = match forced_edge {
-        Some(ip) => Some(ip),
+    let edges: Vec<IpAddr> = match forced_edge {
+        Some(ip) => vec![ip],
         None => {
             if dl_host.ends_with(CDN_SUFFIX) {
-                pick_fastest(&dl_host, &target.url, show)
+                rank_ips(&dl_host, &target.url, show)
             } else {
-                None
+                Vec::new()
             }
         }
     };
@@ -445,6 +527,7 @@ pub fn install(
     let stop = Arc::new(AtomicBool::new(false));
     let total = target.total;
 
+    let run_started = Instant::now();
     let display = if show {
         let c = counter.clone();
         let s = stop.clone();
@@ -452,7 +535,7 @@ pub fn install(
             let mut last_bytes = 0u64;
             let mut last_tick = Instant::now();
             loop {
-                thread::sleep(Duration::from_millis(400));
+                thread::sleep(Duration::from_millis(120));
                 if s.load(Ordering::Relaxed) {
                     break;
                 }
@@ -471,15 +554,8 @@ pub fn install(
                 } else {
                     0.0
                 };
-                eprint!(
-                    "\r  {:>5.1}%  {:>9} / {:<9}  {:>9}/s ",
-                    pct,
-                    human(now_bytes),
-                    human(total),
-                    human(speed as u64)
-                );
+                print_bar(pct, now_bytes, total, speed as u64);
             }
-            eprintln!();
         }))
     } else {
         None
@@ -492,12 +568,9 @@ pub fn install(
         let c = counter.clone();
         let (s, e) = (*start, *end);
         let host = dl_host.clone();
+        let ed = edges.clone();
         handles.push(thread::spawn(move || {
-            let agent = match best_ip {
-                Some(ip) => client_to(&host, ip, 5, 60),
-                None => client(5, 60),
-            };
-            download_part(&agent, &u, s, e, &p, &c)
+            download_part(&host, &u, &ed, s, e, &p, &c)
         }));
         if segments.len() > 12 {
             thread::sleep(Duration::from_millis(30));
@@ -523,6 +596,18 @@ pub fn install(
     stop.store(true, Ordering::Relaxed);
     if let Some(d) = display {
         let _ = d.join();
+    }
+    if show {
+        let done = counter.load(Ordering::Relaxed).min(total);
+        let secs = run_started.elapsed().as_secs_f64();
+        let avg = if secs > 0.0 { done as f64 / secs } else { 0.0 };
+        let pct = if total > 0 {
+            done as f64 * 100.0 / total as f64
+        } else {
+            100.0
+        };
+        print_bar(pct, done, total, avg as u64);
+        eprintln!();
     }
     if let Some(e) = failure {
         return Err(e);
