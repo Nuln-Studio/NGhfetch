@@ -85,7 +85,20 @@ TLS 后端用的是 **native-tls（Windows SChannel）**，即系统证书存储
 cargo build --release
 ```
 
-产物在 `target/release/ghfetch.exe`。体积靠 `opt-level = "z"`、`lto`、`panic = "abort"`、`strip` 四项压下来。
+产物在 `target/release/ghfetch.exe`，Linux 上是 `target/release/ghfetch`。体积靠 `opt-level = "z"`、`lto`、`panic = "abort"`、`strip` 四项压下来。
+
+实测基线：Ubuntu 22.04 + Rust 1.101，`cargo build --release` 耗时 1m17s，产物 758 KB（已 strip，动态链接 `libssl.so.3`）；Windows 产物 0.53 MB。Linux 侧编译前需 `pkg-config` 与 `libssl-dev`。
+
+## 发布
+
+推 `v*` 标签即触发 GitHub Actions，双平台构建并自动挂 Release：
+
+```
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+产出 `ghfetch-linux-x86_64.tar.gz`、`ghfetch-windows-x86_64.zip` 及各自的 `.sha256`，Release 说明自动生成。
 
 ## 用法
 
@@ -195,6 +208,8 @@ GitHub 的 Release 资产由 `githubusercontent.com` 的多个边缘节点提供
 
 
 * **只下 GitHub Release 资产**，不代理浏览器和 `git clone`，这是刻意的边界
+
+* **机房/云主机出口 IP 共享，匿名 API 配额（60 次/小时）很容易耗尽**，报 `github api rate limited`。这类环境务必设 `GITHUB_TOKEN`（配额提到 5000 次/小时），或直接用资产 URL 下载绕开 API
 
 * **签名链接有时效**（数分钟），拿到后必须立刻下载，不能排队等
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Lightweight parallel downloader for GitHub release assets"
 license = "GPL-3.0-only"
-repository = "https://github.com/nulnstudio/ghfetch"
+repository = "https://github.com/Nuln-Studio/NGhfetch"
 
 [dependencies]
 ureq = { version = "2.10", default-features = false, features = ["native-tls"] }
