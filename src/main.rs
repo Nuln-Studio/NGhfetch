@@ -8,6 +8,9 @@ use std::env;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+
+pub(crate) static ANSI: AtomicBool = AtomicBool::new(false);
 
 const BANNER: &str = r#"
   ____   _   _   _____   _____   _____    ____   _   _
@@ -176,7 +179,7 @@ impl From<String> for Fail {
 }
 
 #[cfg(windows)]
-fn vt_ready() -> bool {
+pub(crate) fn vt_ready() -> bool {
     use std::os::windows::io::AsRawHandle;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
     unsafe extern "system" {
@@ -197,7 +200,7 @@ fn vt_ready() -> bool {
 }
 
 #[cfg(not(windows))]
-fn vt_ready() -> bool {
+pub(crate) fn vt_ready() -> bool {
     true
 }
 
@@ -205,9 +208,7 @@ fn clear_screen() {
     if std::env::var_os("GHFETCH_NO_CLEAR").is_some() {
         return;
     }
-    if vt_ready() {
-        eprint!("\x1b[2J\x1b[3J\x1b[H");
-    }
+    eprint!("\x1b[2J\x1b[3J\x1b[H");
 }
 
 fn run(args: &[String]) -> Result<(), Fail> {
@@ -215,7 +216,11 @@ fn run(args: &[String]) -> Result<(), Fail> {
     let show = !opt.quiet
         && (std::io::stderr().is_terminal() || std::env::var_os("GHFETCH_SHOW").is_some());
     if show && !opt.list {
-        clear_screen();
+        let ansi = vt_ready();
+        ANSI.store(ansi, std::sync::atomic::Ordering::Relaxed);
+        if ansi {
+            clear_screen();
+        }
         eprintln!("{}", BANNER);
     }
 

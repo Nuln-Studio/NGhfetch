@@ -419,27 +419,57 @@ fn download_part(
     Err(format!("segment {}-{}: {}", start, end, last_err))
 }
 
-fn bar_of(pct: f64) -> String {
-    const WIDTH: usize = 24;
+fn bar_of(pct: f64, ascii: bool) -> String {
+    const WIDTH: usize = 40;
     let filled = (((pct / 100.0) * WIDTH as f64).round() as usize).min(WIDTH);
-    let mut s = String::with_capacity(WIDTH + 2);
-    s.push('[');
+    let (full, empty) = if ascii { ('#', '-') } else { ('\u{2501}', ' ') };
+    let mut s = String::with_capacity(WIDTH * 3);
     for i in 0..WIDTH {
-        s.push(if i < filled { '#' } else { '-' });
+        s.push(if i < filled { full } else { empty });
     }
-    s.push(']');
     s
 }
 
+fn pair_of(done: u64, total: u64) -> String {
+    let million = total >= 1024 * 1024;
+    let unit = if million { 1024.0 * 1024.0 } else { 1024.0 };
+    let name = if million { "MB" } else { "KB" };
+    format!(
+        "{:>5.2}/{:>5.2} {}",
+        done.min(total) as f64 / unit,
+        total as f64 / unit,
+        name
+    )
+}
+
+fn eta_of(done: u64, total: u64, speed: u64) -> String {
+    if done >= total {
+        return "0:00".into();
+    }
+    if speed < 1024 {
+        return "--:--".into();
+    }
+    let secs = (total - done) / speed;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn ascii_bar() -> bool {
+    !crate::ANSI.load(Ordering::Relaxed) || std::env::var_os("GHFETCH_ASCII").is_some()
+}
+
 fn print_bar(pct: f64, done: u64, total: u64, speed: u64) {
-    eprint!(
-        "\r  {:>5.1}%  {}  {:>9} / {:<9}  {:>9}/s",
-        pct,
-        bar_of(pct),
-        human(done),
-        human(total),
-        human(speed)
+    let line = format!(
+        "  {} {} {:>9}/s eta {}",
+        bar_of(pct, ascii_bar()),
+        pair_of(done, total),
+        human(speed),
+        eta_of(done, total, speed)
     );
+    if ascii_bar() {
+        eprint!("\r{:<86}", line);
+    } else {
+        eprint!("\r{}\x1b[K", line);
+    }
 }
 
 fn human(n: u64) -> String {
@@ -653,11 +683,9 @@ pub fn install(
             100.0
         };
         eprint!(
-            "\r  {:>5.1}%  {}  {:>9} / {:<9}  avg {:>8}/s",
-            pct,
-            bar_of(pct),
-            human(done),
-            human(total),
+            "\r  {} {} avg {:>9}/s",
+            bar_of(pct, ascii_bar()),
+            pair_of(done, total),
             human(avg as u64)
         );
         eprintln!();
