@@ -1,8 +1,61 @@
-# NGhfetch
+<h1 align="center">NGhfetch</h1>
 
-A parallel downloader for GitHub release assets. Single binary at **0.53 MB**, zero system changes — no proxy, no certificates, no hosts edits, no drivers.
+<p align="center">
+  <b>用中文读</b>: <a href="README.md">简体中文</a>
+</p>
 
-New here? Read the [Getting Started guide](docs/getting-started.en.md) — install, options, recipes and troubleshooting all live there.
+<!-- Badge ladder: 3-2-1, wide at the top -->
+<p align="center">
+  <a href="https://www.microsoft.com/windows"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D6.svg?logo=windows&style=flat-square&labelColor=555" alt="Windows | Linux"></a>&nbsp;&nbsp;<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.75+-orange.svg?logo=rust&style=flat-square&labelColor=555" alt="Rust 1.75+"></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square&labelColor=555" alt="GPL-3.0"></a><br>
+  <a href="https://github.com/Nuln-Studio/NGhfetch/releases"><img src="https://img.shields.io/badge/Size-0.53%20MB-2ea44f.svg?style=flat-square&labelColor=555" alt="0.53 MB"></a>&nbsp;&nbsp;<a href="#why-it-stays-light"><img src="https://img.shields.io/badge/Runtime-none%20async--free-5C2D91.svg?style=flat-square&labelColor=555" alt="no async runtime"></a><br>
+  <a href="https://github.com/Nuln-Studio/NGhfetch/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square&labelColor=555" alt="PRs Welcome"></a>
+</p>
+
+***
+
+**Takes GitHub release downloads from 81 KB/s to 3 MB/s — a single 0.53 MB binary, zero system changes: no proxy, no root certificate, no hosts edits.**
+
+> [!TIP]
+> **Current version: v0.1.0** · Windows x86_64 and Linux x86_64
+>
+> Grab the archive for your platform from [GitHub Releases](https://github.com/Nuln-Studio/NGhfetch/releases/latest) — unzip and run, nothing to install. If GitHub is blocked, use the [Gitee mirror](https://gitee.com/nuln-studio/NGhfetch) (releases are not synced there yet, so you would have to build it yourself).
+>
+> [![Download Windows](https://img.shields.io/badge/download-Windows%20x86__64-2ea44f.svg?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-windows-x86_64.zip)&emsp;[![Download Linux](https://img.shields.io/badge/download-Linux%20x86__64-2ea44f.svg?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-linux-x86_64.tar.gz)
+
+## Install
+
+One command, then just type `ghfetch`. The script picks the right build, downloads it, verifies SHA256 and aborts on mismatch.
+
+```powershell
+# Windows: installs into %LOCALAPPDATA%\Programs\NgHfetch and adds it to the user PATH
+irm https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.ps1 | iex
+
+# If GitHub is unreachable, prefix the URL with a mirror
+irm https://gh-proxy.com/https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.ps1 | iex
+```
+
+```bash
+# Linux: installs into ~/.local/bin, never asks for root
+curl -fsSL https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.sh | sh
+
+# If GitHub is unreachable
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.sh | sh
+```
+
+Want to know whether a machine can run it before downloading anything: `sh install.sh --check` (diagnose only). Custom location via `PREFIX=/usr/local/bin sh install.sh`, specific build via `VERSION=v0.1.0`.
+
+### Manual download
+
+| Platform | File | Notes |
+| --- | --- | --- |
+| Windows x86_64 | `ghfetch-windows-x86_64.zip` | Unzip to get `ghfetch.exe`; drop it anywhere |
+| Linux x86_64 | `ghfetch-linux-x86_64.tar.gz` | Unzip to get `ghfetch`; needs OpenSSL 3 + glibc ≥ 2.34 |
+
+Each archive ships with a matching `.sha256`: on Windows use `Get-FileHash ghfetch-windows-x86_64.zip -Algorithm SHA256`, on Linux `sha256sum -c ghfetch-linux-x86_64.tar.gz.sha256`.
+
+Distros still on glibc 2.28 or older (CentOS 7, Kylin V10, UOS 20) are out of reach for now — their repos carry no `libssl.so.3`, and glibc cannot be upgraded in place. Those machines need the musl static build.
+
+New here? Read the [Getting Started guide](docs/getting-started.en.md) — options, recipes, exit codes and troubleshooting all live there.
 
 ## Platform support
 

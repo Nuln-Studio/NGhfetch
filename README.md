@@ -1,10 +1,61 @@
-# NGhfetch
+<h1 align="center">NGhfetch</h1>
 
-> [English](README.en.md)
+<p align="center">
+  <b>Read in English</b>: <a href="README.en.md">English</a>
+</p>
 
-GitHub Release 资产的并行下载器。单文件 **0.53 MB**，零系统改动，不需要代理、证书、hosts 或驱动。
+<!-- 徽章梯形：3-2-1，上宽下窄 -->
+<p align="center">
+  <a href="https://www.microsoft.com/windows"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D6.svg?logo=windows&style=flat-square&labelColor=555" alt="Windows | Linux"></a>&nbsp;&nbsp;<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.75+-orange.svg?logo=rust&style=flat-square&labelColor=555" alt="Rust 1.75+"></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square&labelColor=555" alt="GPL-3.0"></a><br>
+  <a href="https://github.com/Nuln-Studio/NGhfetch/releases"><img src="https://img.shields.io/badge/Size-0.53%20MB-2ea44f.svg?style=flat-square&labelColor=555" alt="0.53 MB"></a>&nbsp;&nbsp;<a href="#为什么它轻"><img src="https://img.shields.io/badge/Runtime-none%20async--free-5C2D91.svg?style=flat-square&labelColor=555" alt="no async runtime"></a><br>
+  <a href="https://github.com/Nuln-Studio/NGhfetch/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square&labelColor=555" alt="PRs Welcome"></a>
+</p>
 
-第一次用先看 [操作指南](docs/操作指南.md)：安装、参数、配方、排错都在里面。
+***
+
+**把 GitHub Release 资产的下载速度从 81 KB/s 拉到 3 MB/s —— 单文件 0.53 MB，零系统改动，不装代理、不装证书、不动 hosts。**
+
+> [!TIP]
+> **当前版本：v0.1.0** · Windows x86_64 与 Linux x86_64
+>
+> [GitHub Releases](https://github.com/Nuln-Studio/NGhfetch/releases/latest) 取对应平台的压缩包，解压即用、无需安装；GitHub 打不开就换 [Gitee 镜像](https://gitee.com/nuln-studio/NGhfetch)（发行版尚未同步，需要自己编译）。
+>
+> [![下载 Windows](https://img.shields.io/badge/下载-Windows%20x86__64-2ea44f.svg?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-windows-x86_64.zip)&emsp;[![下载 Linux](https://img.shields.io/badge/下载-Linux%20x86__64-2ea44f.svg?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/Nuln-Studio/NGhfetch/releases/latest/download/ghfetch-linux-x86_64.tar.gz)
+
+## 安装
+
+一条命令装好，装完直接敲 `ghfetch`。脚本会自动挑平台产物、下载、校验 SHA256，失败就中止。
+
+```powershell
+# Windows：装到 %LOCALAPPDATA%\Programs\NgHfetch，并加进用户 PATH
+irm https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.ps1 | iex
+
+# 走 GitHub 不通时换成镜像前缀
+irm https://gh-proxy.com/https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.ps1 | iex
+```
+
+```bash
+# Linux：装到 ~/.local/bin，全程不提权
+curl -fsSL https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.sh | sh
+
+# 走 GitHub 不通时
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/Nuln-Studio/NGhfetch/master/install.sh | sh
+```
+
+Linux 装之前想先确认这台机器跑不跑得起来（只诊断、不下载）：`sh install.sh --check`。自定义路径用 `PREFIX=/usr/local/bin sh install.sh`，指定版本用 `VERSION=v0.1.0`。
+
+### 手动下载
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows x86_64 | `ghfetch-windows-x86_64.zip` | 解压得 `ghfetch.exe`，扔进任意目录即可 |
+| Linux x86_64 | `ghfetch-linux-x86_64.tar.gz` | 解压得 `ghfetch`，需要 OpenSSL 3 + glibc ≥ 2.34 |
+
+每个包旁边都配了一份 `.sha256`：Windows 用 `Get-FileHash ghfetch-windows-x86_64.zip -Algorithm SHA256`，Linux 用 `sha256sum -c ghfetch-linux-x86_64.tar.gz.sha256`。
+
+CentOS 7 / 麒麟 V10 / UOS 20 这类 glibc 2.28 及更老的系统暂时装不上——它们的仓库里没有 `libssl.so.3`，而 glibc 又不能单独升级。这些机器只能等 musl 静态构建。
+
+第一次用先看 [操作指南](docs/操作指南.md)：参数、配方、退出码、排错都在里面。
 
 ## 平台支持
 
