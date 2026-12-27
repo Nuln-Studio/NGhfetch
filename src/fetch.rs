@@ -108,7 +108,18 @@ fn score_ip(host: &str, url: &str, ip: IpAddr) -> Option<f64> {
     Some(got as f64 / dt)
 }
 
+fn tick(msg: &str) {
+    if ascii_bar() {
+        crate::err_out(&format!("\r{:<44}", msg));
+    } else {
+        crate::err_out(&format!("\r{}\x1b[K", msg));
+    }
+}
+
 fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
+    if show {
+        tick("  probing cdn edges");
+    }
     let mut cands: Vec<IpAddr> = Vec::new();
     if let Ok(addrs) = (host, 443u16).to_socket_addrs() {
         for a in addrs {
@@ -132,8 +143,13 @@ fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
         handles.push(thread::spawn(move || (ip, score_ip(&h, &u, ip))));
     }
 
+    let total = handles.len();
+    if show {
+        tick(&format!("  probing cdn edges 0/{}", total));
+    }
     let mut scored: Vec<(IpAddr, f64)> = Vec::new();
     let mut unreachable: Vec<IpAddr> = Vec::new();
+    let mut probed = 0usize;
     for h in handles {
         if let Ok((ip, score)) = h.join() {
             match score {
@@ -141,10 +157,16 @@ fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
                 None => unreachable.push(ip),
             }
         }
+        probed += 1;
+        if show {
+            tick(&format!("  probing cdn edges {}/{}", probed, total));
+        }
     }
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     if show {
+        tick("");
+        crate::err_out("\n");
         for (ip, s) in &scored {
             eprintln!(
                 "  edge {:<16} {}/s (1 conn)",
@@ -509,17 +531,30 @@ pub fn install(
     }
     let mut found: Option<Target> = None;
     let mut last_err = String::new();
+    let mut fell_back = false;
     for (cand, is_mirror) in &candidates {
+        if show {
+            tick(if *is_mirror {
+                "  probing mirror"
+            } else {
+                "  probing source"
+            });
+        }
         match probe(cand) {
             Ok(t) => {
-                if *is_mirror && show && !use_mirror {
-                    eprintln!("  direct unreachable, falling back to mirror");
-                }
+                fell_back = *is_mirror && !use_mirror;
                 found = Some(t);
                 break;
             }
             Err(e) => last_err = e,
         }
+    }
+    if show {
+        tick("");
+        crate::err_out("\n");
+    }
+    if fell_back && show {
+        eprintln!("  direct unreachable, falling back to mirror");
     }
     let target = found.ok_or_else(|| {
         format!(

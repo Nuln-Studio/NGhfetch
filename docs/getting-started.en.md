@@ -271,6 +271,8 @@ Double-clicking the exe with no arguments prints help and waits for Enter, so th
 | `GITHUB_TOKEN` | Raises API quota from **60/h** to **5000/h** | Datacenters, cloud hosts, shared office egress, batch scripts |
 | `GHFETCH_SHOW=1` | Force the progress bar when stderr is redirected or piped | CI logs or redirected output where you still want progress |
 | `GHFETCH_DIAG=1` | Print per-segment read counts, `avg KB/read`, elapsed time, KB/s, and edge-hopping events | Diagnosing "why is it slow" |
+| `GHFETCH_NO_CLEAR=1` | Skip the startup screen clear, keep earlier output in view | Comparing against output from the previous command |
+| `GHFETCH_ASCII=1` | Use plain ASCII for the banner and bar (`____` and `#`) | Your terminal renders `░ █ ━` double-width and the layout breaks |
 
 Setting them:
 
