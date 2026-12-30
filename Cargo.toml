@@ -3,7 +3,7 @@ name = "ghfetch"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight parallel downloader for GitHub release assets"
-license = "GPL-3.0-only"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/Nuln-Studio/NGhfetch"
 
 [dependencies]

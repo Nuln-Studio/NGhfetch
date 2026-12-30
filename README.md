@@ -6,7 +6,7 @@
 
 <!-- 徽章梯形：3-2-1，上宽下窄 -->
 <p align="center">
-  <a href="https://www.microsoft.com/windows"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D6.svg?logo=windows&style=flat-square&labelColor=555" alt="Windows | Linux"></a>&nbsp;&nbsp;<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.75+-orange.svg?logo=rust&style=flat-square&labelColor=555" alt="Rust 1.75+"></a>&nbsp;&nbsp;<a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square&labelColor=555" alt="GPL-3.0"></a><br>
+  <a href="https://www.microsoft.com/windows"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D6.svg?logo=windows&style=flat-square&labelColor=555" alt="Windows | Linux"></a>&nbsp;&nbsp;<a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.75+-orange.svg?logo=rust&style=flat-square&labelColor=555" alt="Rust 1.75+"></a>&nbsp;&nbsp;<a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT-2ea44f.svg?style=flat-square&labelColor=555" alt="MIT"></a>&nbsp;&nbsp;<a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg?style=flat-square&labelColor=555" alt="Apache-2.0"></a><br>
   <a href="https://github.com/Nuln-Studio/NGhfetch/releases"><img src="https://img.shields.io/badge/Size-0.53%20MB-2ea44f.svg?style=flat-square&labelColor=555" alt="0.53 MB"></a>&nbsp;&nbsp;<a href="#为什么它轻"><img src="https://img.shields.io/badge/Runtime-none%20async--free-5C2D91.svg?style=flat-square&labelColor=555" alt="no async runtime"></a><br>
   <a href="https://github.com/Nuln-Studio/NGhfetch/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square&labelColor=555" alt="PRs Welcome"></a>
 </p>
@@ -292,4 +292,7 @@ GitHub 的 Release 资产由 `githubusercontent.com` 的多个边缘节点提供
 
 ## 协议
 
-GPL-3.0
+MIT OR Apache-2.0 双协议，任选其一：
+
+- [MIT](LICENSE-MIT)
+- [Apache-2.0](LICENSE-APACHE)
