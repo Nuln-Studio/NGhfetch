@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -219,6 +220,24 @@ fn tick(msg: &str) {
     }
 }
 
+fn probe_progress(done: usize, total: usize, ascii: bool) -> String {
+    let pct = if total > 0 {
+        (done as f64 / total as f64) * 100.0
+    } else {
+        100.0
+    };
+    format!("  source ip  {}  {:>3}/{}", bar_of(pct, ascii), done, total)
+}
+
+fn print_probe_bar(done: usize, total: usize) {
+    let body = probe_progress(done, total, ascii_bar());
+    if ascii_bar() {
+        crate::err_out(&format!("\r{:<86}", body));
+    } else {
+        crate::err_out(&format!("\r{}\x1b[K", body));
+    }
+}
+
 fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
     if show {
         tick("  probing cdn edges");
@@ -239,30 +258,37 @@ fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
         }
     }
 
-    let mut handles = Vec::new();
+    let (tx, rx) = mpsc::channel();
     for ip in cands.iter().copied() {
         let h = host.to_string();
         let u = url.to_string();
-        handles.push(thread::spawn(move || (ip, score_ip(&h, &u, ip))));
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send((ip, score_ip(&h, &u, ip)));
+        });
     }
+    drop(tx);
 
-    let total = handles.len();
+    let total = cands.len();
     if show {
-        tick(&format!("  probing cdn edges 0/{}", total));
+        print_probe_bar(0, total);
     }
     let mut scored: Vec<(IpAddr, f64)> = Vec::new();
     let mut unreachable: Vec<IpAddr> = Vec::new();
     let mut probed = 0usize;
-    for h in handles {
-        if let Ok((ip, score)) = h.join() {
-            match score {
-                Some(s) => scored.push((ip, s)),
-                None => unreachable.push(ip),
+    while probed < total {
+        match rx.recv() {
+            Ok((ip, score)) => {
+                match score {
+                    Some(s) => scored.push((ip, s)),
+                    None => unreachable.push(ip),
+                }
+                probed += 1;
+                if show {
+                    print_probe_bar(probed, total);
+                }
             }
-        }
-        probed += 1;
-        if show {
-            tick(&format!("  probing cdn edges {}/{}", probed, total));
+            Err(_) => break,
         }
     }
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -950,5 +976,15 @@ mod tests {
                 assert_eq!(covered, total);
             }
         }
+    }
+
+    #[test]
+    fn probe_progress_shows_a_real_bar() {
+        let partial = probe_progress(1, 5, true);
+        assert!(partial.contains("########--------------------------------"));
+        assert!(partial.contains("1/5"));
+        let full = probe_progress(5, 5, true);
+        assert!(full.contains(&"#".repeat(40)));
+        assert!(full.contains("5/5"));
     }
 }
