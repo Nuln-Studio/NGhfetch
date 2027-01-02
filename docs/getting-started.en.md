@@ -14,7 +14,7 @@ One-line pitch: **a multi-connection downloader for GitHub release assets and an
 
 - Splits one download into many parallel segments to saturate your bandwidth
 - Picks the release asset that matches your OS and architecture automatically
-- Probes CDN edges and pins the fastest one, hopping away from edges that degrade mid-transfer
+- Probes CDN edges, serves work from the fastest healthy one, and requeues the unfinished ranges of failed edges
 - Resumes interrupted downloads
 
 **Things to be aware of:**
@@ -95,7 +95,7 @@ release 16.0.0 -> ripgrep-16.0.0-x86_64-pc-windows-msvc.zip (1.70 MB)
   edge 185.199.111.133  920.11 KB/s (1 conn)
   edge 185.199.108.133  310.05 KB/s (1 conn)
   edge 185.199.110.133  unreachable
-  ripgrep-16.0.0-x86_64-pc-windows-msvc.zip  1.70 MB  16 segment(s)  ranged
+  ripgrep-16.0.0-x86_64-pc-windows-msvc.zip  1.70 MB  16 segment(s)  ranged  archive
     0.8%    14.80 KB / 1.70 MB      123.24 KB/s
    53.0%     1.13 MB / 1.70 MB        3.47 MB/s
   100.0%     1.70 MB / 1.70 MB     avg  1.75 MB/s
@@ -107,10 +107,11 @@ release 16.0.0 -> ripgrep-16.0.0-x86_64-pc-windows-msvc.zip (1.70 MB)
 | Line | Meaning |
 |---|---|
 | `release 16.0.0 -> xxx.zip` | Release version found, and the asset finally selected |
+| `source ip` progress bar | Progress of the CDN source probe; it advances after each candidate returns, then the `edge` results are printed line by line |
 | `edge 185.199.x.x  1.48 MB/s (1 conn)` | Single-connection probe speed per CDN edge; `(1 conn)` is a reminder that this is not your final speed |
-| `edge ... unreachable` | Edge not reachable at this moment; ranked last |
-| `16 segment(s)  ranged` | Splits into 16 parallel segments; `ranged` means the server supports byte ranges, `single-stream` means it does not |
-| Progress bar | Refreshes every 120 ms, speed is smoothed |
+| `edge ... unreachable` | Edge not reachable at this moment; shown only, never given work |
+| `16 segment(s)  ranged  archive` | Splits into 16 parallel segments; `ranged` means the server supports byte ranges, `single-stream` means it does not; `auto` mode also shows `auto: 8 conn, archive` |
+| Download progress bar | Refreshes every 60 ms, speed is smoothed |
 | `avg 1.75 MB/s` | Average speed over the whole download (not the peak) |
 | `saved to ...` | Final file location |
 
@@ -159,9 +160,22 @@ Where the file lands. **The meaning depends on whether the path already exists a
 
 **The most common trap**: you want files in `D:\setup` but the directory doesn't exist yet — you get an extensionless file named `setup`. Create the directory first.
 
-### 4.3 `-j, --jobs <n>`
+### 4.3 `-j, --jobs <n|auto>`
 
-Parallel connections, default **16**, minimum 1.
+Parallel connections, default **16**, minimum 1; `-j auto` chooses by total file size.
+
+`auto` tiers:
+
+| File size | Connections |
+|---|---|
+| Below 512 KiB | 2 |
+| 512 KiB to under 1 MiB | 4 |
+| 1 to under 8 MiB | 8 |
+| 8 to under 64 MiB | 16 |
+| 64 to under 256 MiB | 24 |
+| 256 MiB and above | 32 |
+
+A manual `-j <n>` still caps the count at `n`. The actual segment count is chosen from **file size, asset kind, and the connection cap**: segments = min(connection cap, ceil(size / minimum segment size for the kind)). Only servers with `Range` support split in parallel; otherwise it is a single stream. Minimum segment sizes: archives and generic files 64 KiB, installers and binaries 128 KiB, disk images 256 KiB. Segment count is independent of CDN edge count and is never fixed at four.
 
 This is the only source of speed — GitHub throttles **each connection** to roughly 100 KB/s, so 16 connections is what gets you to 1.5–1.8 MB/s. Don't blindly max it out:
 
@@ -270,7 +284,7 @@ Double-clicking the exe with no arguments prints help and waits for Enter, so th
 |---|---|---|
 | `GITHUB_TOKEN` | Raises API quota from **60/h** to **5000/h** | Datacenters, cloud hosts, shared office egress, batch scripts |
 | `GHFETCH_SHOW=1` | Force the progress bar when stderr is redirected or piped | CI logs or redirected output where you still want progress |
-| `GHFETCH_DIAG=1` | Print per-segment read counts, `avg KB/read`, elapsed time, KB/s, and edge-hopping events | Diagnosing "why is it slow" |
+| `GHFETCH_DIAG=1` | Print per-segment read counts, `avg KB/read`, elapsed time, KB/s, and source-failure/requeue events | Diagnosing "why is it slow" |
 | `GHFETCH_NO_CLEAR=1` | Skip the startup screen clear, keep earlier output in view | Comparing against output from the previous command |
 | `GHFETCH_ASCII=1` | Use plain ASCII for the banner and bar (`____` and `#`) | Your terminal renders `░ █ ━` double-width and the layout breaks |
 
@@ -342,13 +356,13 @@ Rerun the **exact same** command. It reads existing segment lengths and continue
 Three things are worth remembering:
 
 1. **Many connections are the foundation.** GitHub throttles per connection, so single-connection tuning has a hard ceiling; `-j` is where speed comes from.
-2. **Edge selection.** Before downloading it probes the DNS-resolved IPs plus four fixed CDN edges (`185.199.108-111.133`) concurrently, taking 16 KB each with an 800 ms hard cutoff, then starts on the fastest.
-3. **Hopping off slow edges.** If a segment drops below 60 KB/s over a 3-second window on its edge, it disconnects and resumes on the next edge (at most twice). So speed wobbles but trends upward.
+2. **Edge selection.** Before downloading it probes the DNS-resolved IPs plus four fixed CDN edges (`185.199.108-111.133`) concurrently, taking 16 KB each with an 800 ms hard cutoff while a `source ip` progress bar tracks the probe. Only reachable edges enter the scheduler, starting with the fastest.
+3. **Failed sources requeue.** All connections take ranges from one shared segment queue. If an edge fails to connect, returns a rate-limit/abnormal status, or a segment falls below 60 KB/s over a 3-second window on it, the unfinished range goes back into the queue with downloaded bytes kept and is picked up by the fastest healthy edge. If every edge is down, it cools down for 1 second and retries from the fastest; each segment gets at most 6 source attempts.
 
-With `GHFETCH_DIAG=1` you can see hops:
+With `GHFETCH_DIAG=1` you can see source failures and requeues:
 
 ```
-  seg 786432-917503: 42 KB/s on edge, hopping
+  seg 786432-917503: 42 KB/s on source 185.199.108.133, requeueing
 ```
 
 ---
@@ -360,8 +374,8 @@ With `GHFETCH_DIAG=1` you can see hops:
 | `github api rate limited` | Anonymous API quota (60/h) exhausted | Set `GITHUB_TOKEN`, or use a direct asset URL |
 | `http 403` / `http 429` | Too many connections, throttled | Wait a few minutes, drop `-j` to 8–16 |
 | `cannot reach the download entry point` | Direct and all mirrors failed | Check network/DNS; make sure no accelerator or firewall is blocking |
-| All `edge ... unreachable` | DNS hijacked or every edge down | Try `-e 185.199.109.133`, or `-m` for mirrors |
-| Speed fluctuates | Edges themselves fluctuate | Normal; the tool hops automatically, or pin a stable one with `-e` |
+| All `edge ... unreachable` | Probing found no reachable fixed edge | It falls back to system DNS and keeps trying; if that still fails, try `-e 185.199.109.133`, or `-m` for mirrors |
+| Speed fluctuates | Edges themselves fluctuate | Normal; failed or slow edges hand unfinished ranges back to the fastest healthy edge, or pin a stable one with `-e` |
 | `size mismatch` | Merged size doesn't match (very rare) | Delete the same-named `.ghp*` segment files and rerun |
 | Wrong asset picked | Non-standard naming | `-l` to inspect names, then `-a` to specify |
 | Double-click closes instantly | No-arg double-click waits for Enter | If it really closes, run it from a terminal to see the error |

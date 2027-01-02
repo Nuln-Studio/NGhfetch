@@ -162,6 +162,9 @@ ghfetch git-for-windows/git --list
 # Output directory and connection count
 ghfetch git-for-windows/git -a 64-bit -o D:\setup -j 32
 
+# Let the file size pick the connection count
+ghfetch git-for-windows/git -a 64-bit -o D:\setup -j auto
+
 # Direct asset URL
 ghfetch https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip
 ```
@@ -169,13 +172,17 @@ ghfetch https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-1
 | Option | Description |
 | ----------------- | ------------------- |
 | `-o, --output`    | Output file or directory; defaults to the asset's own name |
-| `-j, --jobs`      | Parallel connections, default 16 |
+| `-j, --jobs <n>` (also accepts `auto`) | Parallel connections, default 16; `auto` picks by file size |
 | `-a, --asset`     | Only assets whose names contain this keyword |
 | `-l, --list`      | List assets without downloading |
 | `-m, --mirror`    | Force public mirrors, skip direct |
 | `-e, --edge <ip>` | Pin a CDN edge IP, skip auto-probing |
 | `-f, --force`     | Re-download even if the output already exists |
 | `-q, --quiet`     | No progress; print only the final path on stdout |
+
+`-j auto` picks connections by total file size: 2 below 512 KiB, 4 from 512 KiB to under 1 MiB, 8 from 1 to under 8 MiB, 16 from 8 to under 64 MiB, 24 from 64 to under 256 MiB, and 32 above that. A manual `-j <n>` still caps the count at `n`.
+
+The actual number of segments is chosen from **file size, asset kind, and the connection cap**: segments = min(connection cap, ceil(size / minimum segment size for the kind)). Parallel splitting only happens when the server supports `Range`; otherwise it is a single stream. Archives and generic files use a 64 KiB minimum segment, installers and binaries 128 KiB, disk images 256 KiB. Segment count is independent of the number of CDN edges and is never fixed at four. In `auto` mode the status line shows the jobs and kind actually used, for example `8 segment(s)  ranged  auto: 8 conn, archive`.
 
 Set `GITHUB_TOKEN` to raise the API quota from 60 to 5000 requests per hour.
 
@@ -214,15 +221,15 @@ Same moment, same signed link, same single connection, measured:
 
 **Nearly 10× apart — and DNS hands you one of them at random.** Hence the impression that "the same command is sometimes blazing and sometimes crawling".
 
-Before downloading, `ghfetch` probes these edges concurrently, picks the fastest one right now, and pins every segment connection to it.
+Before downloading, `ghfetch` probes these edges concurrently while a `source ip` progress bar tracks completed candidates. It picks the fastest healthy edge right now and hands it the shared queue of segment connections. Edges reported as `unreachable` are listed but no longer receive any work.
 
 At runtime it prints probe results line by line, like `edge 185.199.110.133  843.51 KB/s (1 conn)`. `(1 conn)` means this is a **single-connection** sample; the actual download stacks `-j` connections and is usually an order of magnitude faster — tens of KB/s on one connection does not mean slow overall.
 
-Probing is concurrent: 16 KB per edge with an 800 ms hard cutoff, usually finishing in a few hundred milliseconds. Early versions probed serially with a 3-second read timeout and 6-second connect timeout per candidate; with four or five candidates the fixed overhead alone was 10–20 seconds — longer than the download itself for small files.
+Probing is concurrent: 16 KB per edge with an 800 ms hard cutoff, usually finishing in a few hundred milliseconds. The progress bar advances as soon as any candidate returns, so one slow probe does not stall it. Early versions probed serially with a 3-second read timeout and 6-second connect timeout per candidate; with four or five candidates the fixed overhead alone was 10–20 seconds — longer than the download itself for small files.
 
 Use `-e` to pin an edge manually and skip probing; pinning also disables edge hopping.
 
-During transfer it keeps watching: if a segment falls below 60 KB/s over 3 seconds on its edge, it disconnects and resumes on the next edge (keeping downloaded bytes), at most twice. Hitting a degrading edge never means waiting it out.
+During transfer every connection takes ranges from one shared segment queue. If an edge fails to connect, returns a rate-limit or abnormal status, or a segment falls below 60 KB/s over 3 seconds on it, the unfinished range goes back into the queue with downloaded bytes kept. The fastest healthy edge then picks it up, and the broken edge is temporarily marked unavailable. If every edge is down, it cools down for 1 second and retries from the fastest one; if probing finds no reachable edge at all, it falls back to system DNS. Each segment gets at most 6 source attempts so permanently bad sources cannot loop forever.
 
 Note that probe results reflect only that instant, and edges keep changing — it is not a silver bullet, but it removes the biggest variable: randomly landing on a slow edge.
 
