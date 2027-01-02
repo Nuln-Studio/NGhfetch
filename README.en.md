@@ -190,7 +190,7 @@ Progress is shown only on a terminal by default; when redirecting to a log or pi
 
 In an interactive run it clears the screen and then prints the project name as ASCII art — both on stderr, on a terminal only, and never with `-q` or `-l`. Set `GHFETCH_NO_CLEAR=1` to keep the screen intact.
 
-Both the banner and the progress bar use block glyphs (`░ █ ▀ ━`), written through `WriteConsoleW` on Windows so the console code page cannot mangle them. If your terminal renders blocks double-width and the layout breaks, set `GHFETCH_ASCII=1` to swap in a plain ASCII banner and a `#` bar.
+The banner and download progress bar use block glyphs (`░ █ ▀ ━`), written through `WriteConsoleW` on Windows so the console code page cannot mangle them; the source-IP probe bar always uses a rolling `=` inside `[ ]`. If your terminal renders blocks double-width and the layout breaks, set `GHFETCH_ASCII=1` to swap in a plain ASCII banner and a `#` download bar.
 
 Exit codes: `0` success, `1` usage or local error, `2` network or transfer failure (retryable), `3` release or asset not found (retrying will not help).
 
@@ -221,11 +221,11 @@ Same moment, same signed link, same single connection, measured:
 
 **Nearly 10× apart — and DNS hands you one of them at random.** Hence the impression that "the same command is sometimes blazing and sometimes crawling".
 
-Before downloading, `ghfetch` probes these edges concurrently while a `source ip` progress bar tracks completed candidates. It picks the fastest healthy edge right now and hands it the shared queue of segment connections. Edges reported as `unreachable` are listed but no longer receive any work.
+Before downloading, `ghfetch` probes these edges concurrently while a `source ip` progress bar tracks completed candidates with a rolling `=` inside `[ ]`. It picks the fastest healthy edge right now and hands it the shared queue of segment connections. Edges reported as `unreachable` are listed but no longer receive any work.
 
 At runtime it prints probe results line by line, like `edge 185.199.110.133  843.51 KB/s (1 conn)`. `(1 conn)` means this is a **single-connection** sample; the actual download stacks `-j` connections and is usually an order of magnitude faster — tens of KB/s on one connection does not mean slow overall.
 
-Probing is concurrent: 16 KB per edge with an 800 ms hard cutoff, usually finishing in a few hundred milliseconds. The progress bar advances as soon as any candidate returns, so one slow probe does not stall it. Early versions probed serially with a 3-second read timeout and 6-second connect timeout per candidate; with four or five candidates the fixed overhead alone was 10–20 seconds — longer than the download itself for small files.
+Probing is concurrent: 16 KB per edge with an 800 ms hard cutoff, usually finishing in a few hundred milliseconds. The `=` band keeps scrolling inside the brackets while the candidate counter advances as soon as any candidate returns, so one slow probe does not stall it. Early versions probed serially with a 3-second read timeout and 6-second connect timeout per candidate; with four or five candidates the fixed overhead alone was 10–20 seconds — longer than the download itself for small files.
 
 Use `-e` to pin an edge manually and skip probing; pinning also disables edge hopping.
 

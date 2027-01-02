@@ -107,7 +107,7 @@ release 16.0.0 -> ripgrep-16.0.0-x86_64-pc-windows-msvc.zip (1.70 MB)
 | Line | Meaning |
 |---|---|
 | `release 16.0.0 -> xxx.zip` | Release version found, and the asset finally selected |
-| `source ip` progress bar | Progress of the CDN source probe; it advances after each candidate returns, then the `edge` results are printed line by line |
+| `source ip` progress bar | Progress of the CDN source probe; a `=` band scrolls back and forth inside `[ ]` while the candidate count advances, then the `edge` results are printed line by line |
 | `edge 185.199.x.x  1.48 MB/s (1 conn)` | Single-connection probe speed per CDN edge; `(1 conn)` is a reminder that this is not your final speed |
 | `edge ... unreachable` | Edge not reachable at this moment; shown only, never given work |
 | `16 segment(s)  ranged  archive` | Splits into 16 parallel segments; `ranged` means the server supports byte ranges, `single-stream` means it does not; `auto` mode also shows `auto: 8 conn, archive` |
@@ -356,7 +356,7 @@ Rerun the **exact same** command. It reads existing segment lengths and continue
 Three things are worth remembering:
 
 1. **Many connections are the foundation.** GitHub throttles per connection, so single-connection tuning has a hard ceiling; `-j` is where speed comes from.
-2. **Edge selection.** Before downloading it probes the DNS-resolved IPs plus four fixed CDN edges (`185.199.108-111.133`) concurrently, taking 16 KB each with an 800 ms hard cutoff while a `source ip` progress bar tracks the probe. Only reachable edges enter the scheduler, starting with the fastest.
+2. **Edge selection.** Before downloading it probes the DNS-resolved IPs plus four fixed CDN edges (`185.199.108-111.133`) concurrently, taking 16 KB each with an 800 ms hard cutoff while a `source ip` progress bar (a `=` band scrolling inside `[ ]`) tracks the probe. Only reachable edges enter the scheduler, starting with the fastest.
 3. **Failed sources requeue.** All connections take ranges from one shared segment queue. If an edge fails to connect, returns a rate-limit/abnormal status, or a segment falls below 60 KB/s over a 3-second window on it, the unfinished range goes back into the queue with downloaded bytes kept and is picked up by the fastest healthy edge. If every edge is down, it cools down for 1 second and retries from the fastest; each segment gets at most 6 source attempts.
 
 With `GHFETCH_DIAG=1` you can see source failures and requeues:
