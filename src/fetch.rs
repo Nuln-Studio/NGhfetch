@@ -112,7 +112,7 @@ pub fn auto_jobs(total: u64) -> u64 {
     const MIB: u64 = 1024 * KIB;
     match total {
         t if t < 512 * KIB => 2,
-        t if t < 1 * MIB => 4,
+        t if t < MIB => 4,
         t if t < 8 * MIB => 8,
         t if t < 64 * MIB => 16,
         t if t < 256 * MIB => 24,
