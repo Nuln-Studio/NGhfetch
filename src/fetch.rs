@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -308,9 +309,7 @@ fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
         }
     }
 
-    let mut out: Vec<IpAddr> = scored.into_iter().map(|(ip, _)| ip).collect();
-    out.extend(unreachable);
-    out
+    scored.into_iter().map(|(ip, _)| ip).collect()
 }
 
 struct Target {
@@ -449,125 +448,396 @@ fn part_path(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(format!("{}.ghp{}", base.display(), index))
 }
 
-fn download_part(
+const MAX_PART_ATTEMPTS: u32 = 6;
+const EDGE_COOLDOWN: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Part {
+    index: usize,
+    start: u64,
+    end: u64,
+    attempts: u32,
+}
+
+enum PartError {
+    Source(String),
+    Local(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    Ready(usize, Option<IpAddr>),
+    Wait(Duration),
+    Empty,
+}
+
+struct EdgeState {
+    down: Vec<bool>,
+    cooldown_until: Option<Instant>,
+}
+
+struct EdgePool {
+    sources: Vec<Option<IpAddr>>,
+    state: Mutex<EdgeState>,
+}
+
+impl EdgePool {
+    fn new(sources: Vec<Option<IpAddr>>) -> EdgePool {
+        let count = sources.len();
+        EdgePool {
+            sources,
+            state: Mutex::new(EdgeState {
+                down: vec![false; count],
+                cooldown_until: None,
+            }),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    fn pick(&self) -> Pick {
+        if self.sources.is_empty() {
+            return Pick::Empty;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(index) = state.down.iter().position(|down| !*down) {
+            return Pick::Ready(index, self.sources[index]);
+        }
+        if let Some(until) = state.cooldown_until {
+            let now = Instant::now();
+            if now < until {
+                return Pick::Wait(until - now);
+            }
+        }
+        for down in state.down.iter_mut() {
+            *down = false;
+        }
+        state.cooldown_until = None;
+        Pick::Ready(0, self.sources[0])
+    }
+
+    fn mark_down(&self, index: usize) {
+        let mut state = self.state.lock().unwrap();
+        if index >= state.down.len() {
+            return;
+        }
+        state.down[index] = true;
+        if state.down.iter().all(|down| *down) {
+            state.cooldown_until = Some(Instant::now() + EDGE_COOLDOWN);
+        }
+    }
+}
+
+struct QueueState {
+    pending: VecDeque<Part>,
+    completed: usize,
+    failure: Option<String>,
+}
+
+struct Scheduler {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    pool: EdgePool,
+    total: usize,
+    stop: Arc<AtomicBool>,
+}
+
+impl Scheduler {
+    fn new(sources: Vec<Option<IpAddr>>, segments: &[(u64, u64)], stop: Arc<AtomicBool>) -> Scheduler {
+        let pending = segments
+            .iter()
+            .enumerate()
+            .map(|(index, &(start, end))| Part {
+                index,
+                start,
+                end,
+                attempts: 0,
+            })
+            .collect();
+        let total = segments.len();
+        let sources = if sources.is_empty() {
+            vec![None]
+        } else {
+            sources
+        };
+        Scheduler {
+            state: Mutex::new(QueueState {
+                pending,
+                completed: 0,
+                failure: None,
+            }),
+            cv: Condvar::new(),
+            pool: EdgePool::new(sources),
+            total,
+            stop,
+        }
+    }
+
+    fn take_part(&self) -> Option<Part> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(part) = state.pending.pop_front() {
+                return Some(part);
+            }
+            if state.completed >= self.total {
+                return None;
+            }
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    fn wait_source(&self) -> Option<(usize, Option<IpAddr>)> {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            match self.pool.pick() {
+                Pick::Ready(index, ip) => return Some((index, ip)),
+                Pick::Wait(delay) => {
+                    thread::sleep(delay.min(Duration::from_millis(100)));
+                }
+                Pick::Empty => return None,
+            }
+        }
+    }
+
+    fn complete_part(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.completed += 1;
+        if state.completed >= self.total {
+            self.cv.notify_all();
+        }
+    }
+
+    fn requeue(&self, part: Part) {
+        let mut state = self.state.lock().unwrap();
+        state.pending.push_back(part);
+        self.cv.notify_one();
+    }
+
+    fn fail(&self, message: String) {
+        let mut state = self.state.lock().unwrap();
+        if state.failure.is_none() {
+            state.failure = Some(message);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        self.cv.notify_all();
+    }
+}
+
+fn source_label(ip: Option<IpAddr>) -> String {
+    match ip {
+        Some(ip) => ip.to_string(),
+        None => "system-dns".to_string(),
+    }
+}
+
+fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+fn download_part_once(
     host: &str,
     url: &str,
-    edges: &[IpAddr],
+    ip: Option<IpAddr>,
     start: u64,
     end: u64,
     path: &Path,
     counter: &AtomicU64,
-) -> Result<(), String> {
+    stop: &AtomicBool,
+    allow_hop: bool,
+) -> Result<(), PartError> {
     let want = end - start + 1;
-    let initial = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).min(want);
-    counter.fetch_add(initial, Ordering::Relaxed);
-    if initial >= want {
+    let have = std::fs::metadata(path)
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .min(want);
+    if have >= want {
         return Ok(());
     }
-    let mut last_err = String::new();
-    for attempt in 0..3u64 {
-        let have = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0).min(want);
-        if have >= want {
-            return Ok(());
-        }
-        let agent = match edges.get(attempt as usize % edges.len().max(1)) {
-            Some(ip) if !edges.is_empty() => client_to(host, *ip, 5, 60),
-            _ => client(5, 60),
-        };
-        let from = start + have;
-        let resp = match agent
-            .get(url)
-            .set("Accept-Encoding", "identity")
-            .set("Range", &format!("bytes={}-{}", from, end))
-            .call()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = e.to_string();
-                thread::sleep(Duration::from_millis(400 * (attempt + 1)));
-                continue;
-            }
-        };
-        let status = resp.status();
-        if status == 403 || status == 429 {
-            last_err = format!("http {} (rate limited, wait or lower -j)", status);
-            thread::sleep(Duration::from_millis(1500 * (attempt + 1)));
-            continue;
-        }
-        if status != 206 && status != 200 {
-            last_err = format!("http {}", status);
-            thread::sleep(Duration::from_millis(400 * (attempt + 1)));
-            continue;
-        }
-        let diag = std::env::var_os("GHFETCH_DIAG").is_some();
-        let mut file = match OpenOptions::new().create(true).append(true).open(path) {
-            Ok(f) => f,
-            Err(e) => return Err(format!("{}: {}", path.display(), e)),
-        };
-        let mut reader = resp.into_reader();
-        let mut buf = vec![0u8; 128 * 1024];
-        let mut got = have;
-        let mut stream_err: Option<String> = None;
-        let mut reads = 0u64;
-        let started = std::time::Instant::now();
-        let can_hop = edges.len() > 1 && attempt + 1 < 3 && (want - have) > 128 * 1024;
-        let mut mark_bytes = got;
-        let mut mark_time = started;
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Err(e) = file.write_all(&buf[..n]) {
-                        return Err(format!("{}: {}", path.display(), e));
-                    }
-                    got += n as u64;
-                    reads += 1;
-                    counter.fetch_add(n as u64, Ordering::Relaxed);
-                    if can_hop && mark_time.elapsed() >= Duration::from_secs(3) {
-                        let secs = mark_time.elapsed().as_secs_f64();
-                        let rate = (got - mark_bytes) as f64 / 1024.0 / secs;
-                        if rate < 60.0 {
-                            if diag {
-                                eprintln!(
-                                    "  seg {}-{}: {:.0} KB/s on edge, hopping",
-                                    start, end, rate
-                                );
-                            }
-                            stream_err = Some(format!("{:.0} KB/s here, hopping edge", rate));
-                            break;
-                        }
-                        mark_bytes = got;
-                        mark_time = std::time::Instant::now();
-                    }
-                }
-                Err(e) => {
-                    stream_err = Some(e.to_string());
-                    break;
-                }
-            }
-        }
-        let _ = file.flush();
-        drop(file);
-        if diag && reads > 0 {
-            let secs = started.elapsed().as_secs_f64();
-            let bytes = (got - have) as f64;
-            eprintln!(
-                "seg {}-{}: {} reads, avg {:.2} KB/read, {:.2}s, {:.0} KB/s",
-                start,
-                end,
-                reads,
-                bytes / reads as f64 / 1024.0,
-                secs,
-                bytes / 1024.0 / secs
-            );
-        }
-        if got >= want {
-            return Ok(());
-        }
-        last_err = stream_err.unwrap_or_else(|| format!("incomplete {} of {}", got, want));
-        thread::sleep(Duration::from_millis(400 * (attempt + 1)));
+    let source = source_label(ip);
+    let agent = match ip {
+        Some(ip) => client_to(host, ip, 5, 60),
+        None => client(5, 60),
+    };
+    let from = start + have;
+    let resp = agent
+        .get(url)
+        .set("Accept-Encoding", "identity")
+        .set("Range", &format!("bytes={}-{}", from, end))
+        .call()
+        .map_err(|e| PartError::Source(format!("source {}: {}", source, e)))?;
+    let status = resp.status();
+    if status == 403 || status == 429 {
+        return Err(PartError::Source(format!(
+            "source {}: http {} (rate limited, wait or lower -j)",
+            source, status
+        )));
     }
-    Err(format!("segment {}-{}: {}", start, end, last_err))
+    if status != 206 && !(status == 200 && start == 0 && have == 0) {
+        return Err(PartError::Source(format!(
+            "source {}: http {} (expected a range response)",
+            source, status
+        )));
+    }
+
+    let diag = std::env::var_os("GHFETCH_DIAG").is_some();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| PartError::Local(format!("{}: {}", path.display(), e)))?;
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut got = have;
+    let mut stream_err: Option<String> = None;
+    let mut reads = 0u64;
+    let started = Instant::now();
+    let can_hop = allow_hop && (want - have) > 128 * 1024;
+    let mut mark_bytes = got;
+    let mut mark_time = started;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            stream_err = Some(format!("source {}: cancelled", source));
+            break;
+        }
+        let remaining = (want - got).min(buf.len() as u64) as usize;
+        if remaining == 0 {
+            break;
+        }
+        match reader.read(&mut buf[..remaining]) {
+            Ok(0) => break,
+            Ok(n) => {
+                file.write_all(&buf[..n])
+                    .map_err(|e| PartError::Local(format!("{}: {}", path.display(), e)))?;
+                got += n as u64;
+                reads += 1;
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+                if can_hop && mark_time.elapsed() >= Duration::from_secs(3) {
+                    let secs = mark_time.elapsed().as_secs_f64();
+                    let rate = (got - mark_bytes) as f64 / 1024.0 / secs;
+                    if rate < 60.0 {
+                        if diag {
+                            eprintln!(
+                                "  seg {}-{}: {:.0} KB/s on source {}, requeueing",
+                                start, end, rate, source
+                            );
+                        }
+                        stream_err = Some(format!(
+                            "source {}: {:.0} KB/s here, requeueing",
+                            source, rate
+                        ));
+                        break;
+                    }
+                    mark_bytes = got;
+                    mark_time = Instant::now();
+                }
+            }
+            Err(e) => {
+                stream_err = Some(format!("source {}: {}", source, e));
+                break;
+            }
+        }
+    }
+    let _ = file.flush();
+    drop(file);
+    if diag && reads > 0 {
+        let secs = started.elapsed().as_secs_f64();
+        let bytes = (got - have) as f64;
+        eprintln!(
+            "seg {}-{}: {} reads, avg {:.2} KB/read, {:.2}s, {:.0} KB/s",
+            start,
+            end,
+            reads,
+            bytes / reads as f64 / 1024.0,
+            secs,
+            bytes / 1024.0 / secs
+        );
+    }
+    if got >= want {
+        Ok(())
+    } else {
+        Err(PartError::Source(stream_err.unwrap_or_else(|| {
+            format!("source {}: incomplete {} of {} bytes", source, got, want)
+        })))
+    }
+}
+
+fn worker_loop(
+    scheduler: Arc<Scheduler>,
+    host: String,
+    url: String,
+    base: PathBuf,
+    counter: Arc<AtomicU64>,
+) {
+    let allow_hop = scheduler.pool.len() > 1;
+    let diag = std::env::var_os("GHFETCH_DIAG").is_some();
+    loop {
+        let mut part = match scheduler.take_part() {
+            Some(part) => part,
+            None => return,
+        };
+        let (source_index, source_ip) = match scheduler.wait_source() {
+            Some(source) => source,
+            None => return,
+        };
+        let path = part_path(&base, part.index);
+        let result = download_part_once(
+            &host,
+            &url,
+            source_ip,
+            part.start,
+            part.end,
+            &path,
+            &counter,
+            &scheduler.stop,
+            allow_hop,
+        );
+        match result {
+            Ok(()) => scheduler.complete_part(),
+            Err(PartError::Local(message)) => {
+                scheduler.fail(format!("segment {}-{}: {}", part.start, part.end, message));
+                return;
+            }
+            Err(PartError::Source(message)) => {
+                if scheduler.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                part.attempts += 1;
+                if part.attempts >= MAX_PART_ATTEMPTS {
+                    scheduler.fail(format!("segment {}-{}: {}", part.start, part.end, message));
+                    return;
+                }
+                scheduler.pool.mark_down(source_index);
+                if diag {
+                    eprintln!(
+                        "  seg {}-{}: source {} failed ({}), queued for another source",
+                        part.start, part.end, source_label(source_ip), message
+                    );
+                }
+                sleep_unless_stopped(
+                    Duration::from_millis(250 * part.attempts as u64),
+                    &scheduler.stop,
+                );
+                if scheduler.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                scheduler.requeue(part);
+            }
+        }
+    }
 }
 
 fn bar_of(pct: f64, ascii: bool) -> String {
@@ -719,13 +989,21 @@ pub fn install(
     }
 
     let dl_host = host_of(&target.url);
-    let edges: Vec<IpAddr> = match forced_edge {
-        Some(ip) => vec![ip],
+    let sources: Vec<Option<IpAddr>> = match forced_edge {
+        Some(ip) => vec![Some(ip)],
         None => {
-            if dl_host.ends_with(CDN_SUFFIX) {
+            let ranked = if dl_host.ends_with(CDN_SUFFIX) {
                 rank_ips(&dl_host, &target.url, show)
             } else {
                 Vec::new()
+            };
+            if ranked.is_empty() {
+                if show && dl_host.ends_with(CDN_SUFFIX) {
+                    eprintln!("  no reachable source ip, falling back to system dns");
+                }
+                vec![None]
+            } else {
+                ranked.into_iter().map(Some).collect()
             }
         }
     };
@@ -765,10 +1043,26 @@ pub fn install(
     let counter = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let total = target.total;
+    for (index, (start, end)) in segments.iter().enumerate() {
+        let want = end - start + 1;
+        let have = std::fs::metadata(part_path(&out_path, index))
+            .map(|m| m.len())
+            .unwrap_or(0)
+            .min(want);
+        if have > 0 {
+            counter.fetch_add(have, Ordering::Relaxed);
+        }
+    }
 
     let run_started = Instant::now();
     if show {
-        print_bar(0.0, 0, total, 0);
+        let resumed = counter.load(Ordering::Relaxed).min(total);
+        let pct = if total > 0 {
+            resumed as f64 * 100.0 / total as f64
+        } else {
+            0.0
+        };
+        print_bar(pct, resumed, total, 0);
     }
     let display = if show {
         let c = counter.clone();
@@ -814,36 +1108,25 @@ pub fn install(
         None
     };
 
+    let scheduler = Arc::new(Scheduler::new(sources, &segments, stop.clone()));
     let mut handles = Vec::new();
-    for (index, (start, end)) in segments.iter().enumerate() {
+    for _ in 0..segments.len() {
+        let sched = scheduler.clone();
         let u = target.url.clone();
-        let p = part_path(&out_path, index);
         let c = counter.clone();
-        let (s, e) = (*start, *end);
         let host = dl_host.clone();
-        let ed = edges.clone();
+        let base = out_path.clone();
         handles.push(thread::spawn(move || {
-            download_part(&host, &u, &ed, s, e, &p, &c)
+            worker_loop(sched, host, u, base, c)
         }));
         if segments.len() > 12 {
             thread::sleep(Duration::from_millis(30));
         }
     }
 
-    let mut failure: Option<String> = None;
     for h in handles {
-        match h.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if failure.is_none() {
-                    failure = Some(e);
-                }
-            }
-            Err(_) => {
-                if failure.is_none() {
-                    failure = Some("worker terminated".to_string());
-                }
-            }
+        if h.join().is_err() {
+            scheduler.fail("worker terminated".to_string());
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -871,6 +1154,7 @@ pub fn install(
             crate::err_out(&format!("\r{}\x1b[K\n", body));
         }
     }
+    let failure = scheduler.state.lock().unwrap().failure.clone();
     if let Some(e) = failure {
         return Err(e);
     }
@@ -986,5 +1270,133 @@ mod tests {
         let full = probe_progress(5, 5, true);
         assert!(full.contains(&"#".repeat(40)));
         assert!(full.contains("5/5"));
+    }
+
+    #[test]
+    fn edge_pool_uses_fastest_healthy_source_then_cools_down() {
+        let fast: IpAddr = "192.0.2.10".parse().unwrap();
+        let slow: IpAddr = "192.0.2.20".parse().unwrap();
+        let pool = EdgePool::new(vec![Some(fast), Some(slow)]);
+        assert_eq!(pool.pick(), Pick::Ready(0, Some(fast)));
+        pool.mark_down(0);
+        assert_eq!(pool.pick(), Pick::Ready(1, Some(slow)));
+        pool.mark_down(1);
+        assert!(matches!(pool.pick(), Pick::Wait(_)));
+    }
+
+    #[test]
+    fn failed_segment_goes_back_to_the_front_of_the_queue() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let scheduler = Scheduler::new(vec![None], &[(0, 9), (10, 19)], stop);
+        let mut first = scheduler.take_part().unwrap();
+        let second = scheduler.take_part().unwrap();
+        assert_eq!(first.index, 0);
+        assert_eq!(second.index, 1);
+        first.attempts = 1;
+        scheduler.requeue(first);
+        let requeued = scheduler.take_part().unwrap();
+        assert_eq!(requeued.index, 0);
+        assert_eq!(requeued.attempts, 1);
+        scheduler.complete_part();
+        scheduler.complete_part();
+        assert!(scheduler.take_part().is_none());
+    }
+
+    #[test]
+    fn resumes_a_failed_range_and_merges_the_asset() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        fn read_request(stream: &mut TcpStream) -> Option<String> {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Some(String::from_utf8_lossy(&request).into_owned())
+        }
+
+        fn range_of(request: &str) -> Option<(usize, usize)> {
+            let lower = request.to_ascii_lowercase();
+            let pos = lower.find("range: bytes=")?;
+            let value = lower[pos + "range: bytes=".len()..].lines().next()?;
+            let (start, end) = value.split_once('-')?;
+            Some((start.trim().parse().ok()?, end.trim().parse().ok()?))
+        }
+
+        let payload = Arc::new(
+            (0..300_000usize)
+                .map(|i| ((i * 31) % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        let fail_once = Arc::new(AtomicBool::new(true));
+        let server_fail = fail_once.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(stream) => stream,
+                    Err(_) => break,
+                };
+                let request = match read_request(&mut stream) {
+                    Some(request) => request,
+                    None => continue,
+                };
+                let (start, end) = match range_of(&request) {
+                    Some(range) => range,
+                    None => continue,
+                };
+                let end = end.min(server_payload.len() - 1);
+                let body = &server_payload[start..=end];
+                let probe = start == 0 && end == 0;
+                let fail = !probe && server_fail.swap(false, Ordering::SeqCst);
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"fixture.zip\"\r\nConnection: close\r\n\r\n",
+                    start,
+                    end,
+                    server_payload.len(),
+                    body.len()
+                );
+                if stream.write_all(header.as_bytes()).is_err() {
+                    continue;
+                }
+                if fail {
+                    let half = (body.len() / 2).max(1);
+                    let _ = stream.write_all(&body[..half]);
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Both);
+                } else if stream.write_all(body).is_ok() {
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "ghfetch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("fixture.zip");
+        let url = format!("http://{}/fixture.zip", address);
+        let saved = install(&url, &out, Jobs::Fixed(2), false, false, None, true);
+        assert_eq!(saved.unwrap(), out);
+        assert_eq!(std::fs::read(&out).unwrap(), payload.as_slice());
+        assert!(!fail_once.load(Ordering::SeqCst));
+        assert!(!part_path(&out, 0).exists());
+        assert!(!part_path(&out, 1).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(server);
     }
 }
