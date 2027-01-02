@@ -15,6 +15,47 @@ const MIN_SEGMENT: u64 = 128 * 1024;
 
 const CDN_SUFFIX: &str = "githubusercontent.com";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jobs {
+    Fixed(u64),
+    Auto,
+}
+
+impl Jobs {
+    pub fn parse(value: &str) -> Result<Jobs, String> {
+        if value.eq_ignore_ascii_case("auto") {
+            return Ok(Jobs::Auto);
+        }
+        let jobs = value
+            .parse::<u64>()
+            .map_err(|_| format!("invalid --jobs value: {} (expected a number or auto)", value))?;
+        if jobs == 0 {
+            return Err("--jobs must be at least 1".to_string());
+        }
+        Ok(Jobs::Fixed(jobs))
+    }
+
+    pub fn resolve(self, total: u64) -> u64 {
+        match self {
+            Jobs::Fixed(n) => n.max(1),
+            Jobs::Auto => auto_jobs(total),
+        }
+    }
+}
+
+pub fn auto_jobs(total: u64) -> u64 {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    match total {
+        t if t < 512 * KIB => 2,
+        t if t < 1 * MIB => 4,
+        t if t < 8 * MIB => 8,
+        t if t < 64 * MIB => 16,
+        t if t < 256 * MIB => 24,
+        _ => 32,
+    }
+}
+
 const CDN_EDGE_IPS: [&str; 4] = [
     "185.199.108.133",
     "185.199.109.133",
@@ -514,7 +555,7 @@ use std::io::IsTerminal;
 pub fn install(
     url: &str,
     out: &Path,
-    jobs: u64,
+    jobs: Jobs,
     use_mirror: bool,
     show: bool,
     forced_edge: Option<IpAddr>,
@@ -602,7 +643,7 @@ pub fn install(
     };
 
     let segments = if target.ranged {
-        split(target.total, jobs)
+        split(target.total, jobs.resolve(target.total))
     } else {
         vec![(0u64, target.total - 1)]
     };
@@ -754,4 +795,36 @@ pub fn install(
         eprintln!("  saved to {}", out_path.display());
     }
     Ok(out_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fixed_and_auto_jobs() {
+        assert_eq!(Jobs::parse("auto"), Ok(Jobs::Auto));
+        assert_eq!(Jobs::parse("AUTO"), Ok(Jobs::Auto));
+        assert_eq!(Jobs::parse("32"), Ok(Jobs::Fixed(32)));
+        assert!(Jobs::parse("0").is_err());
+        assert!(Jobs::parse("-1").is_err());
+        assert!(Jobs::parse("many").is_err());
+    }
+
+    #[test]
+    fn auto_jobs_scales_with_file_size() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * KIB;
+        assert_eq!(auto_jobs(64 * KIB), 2);
+        assert_eq!(auto_jobs(512 * KIB - 1), 2);
+        assert_eq!(auto_jobs(512 * KIB), 4);
+        assert_eq!(auto_jobs(MIB - 1), 4);
+        assert_eq!(auto_jobs(MIB), 8);
+        assert_eq!(auto_jobs(8 * MIB - 1), 8);
+        assert_eq!(auto_jobs(8 * MIB), 16);
+        assert_eq!(auto_jobs(64 * MIB - 1), 16);
+        assert_eq!(auto_jobs(64 * MIB), 24);
+        assert_eq!(auto_jobs(256 * MIB - 1), 24);
+        assert_eq!(auto_jobs(256 * MIB), 32);
+    }
 }

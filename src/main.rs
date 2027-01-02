@@ -47,7 +47,7 @@ TARGET:
 
 OPTIONS:
     -o, --output <path>            output file or directory (default: asset name)
-    -j, --jobs <n>                 parallel connections (default: 16)
+    -j, --jobs <n|auto>            parallel connections, or auto by file size (default: 16)
     -a, --asset <keyword>          pick asset whose name contains keyword
     -l, --list                     list assets of the release and exit
     -m, --mirror                   force mirror mode, skip direct connection
@@ -80,7 +80,7 @@ EXIT CODES:
 struct Opt {
     target: String,
     output: Option<PathBuf>,
-    jobs: u64,
+    jobs: fetch::Jobs,
     asset: Option<String>,
     list: bool,
     mirror: bool,
@@ -93,7 +93,7 @@ impl Opt {
     fn parse(args: &[String]) -> Result<Opt, String> {
         let mut target: Option<String> = None;
         let mut output: Option<PathBuf> = None;
-        let mut jobs = 16u64;
+        let mut jobs = fetch::Jobs::Fixed(16);
         let mut asset: Option<String> = None;
         let mut list = false;
         let mut mirror = false;
@@ -116,10 +116,7 @@ impl Opt {
                 "-j" | "--jobs" => {
                     i += 1;
                     let v = args.get(i).ok_or_else(|| "missing value for --jobs".to_string())?;
-                    jobs = v.parse::<u64>().map_err(|_| format!("invalid --jobs value: {}", v))?;
-                    if jobs == 0 {
-                        return Err("--jobs must be at least 1".to_string());
-                    }
+                    jobs = fetch::Jobs::parse(v)?;
                 }
                 "-a" | "--asset" => {
                     i += 1;
