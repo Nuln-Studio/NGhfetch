@@ -221,17 +221,41 @@ fn tick(msg: &str) {
     }
 }
 
-fn probe_progress(done: usize, total: usize, ascii: bool) -> String {
-    let pct = if total > 0 {
-        (done as f64 / total as f64) * 100.0
+const PROBE_BAR_WIDTH: usize = 20;
+const PROBE_BAND: usize = 3;
+
+fn probe_bar_frame(frame: usize) -> String {
+    let span = PROBE_BAR_WIDTH - PROBE_BAND + 1;
+    let phase = frame % (span * 2);
+    let pos = if phase < span {
+        phase
     } else {
-        100.0
+        span * 2 - 1 - phase
     };
-    format!("  source ip  {}  {:>3}/{}", bar_of(pct, ascii), done, total)
+    let mut bar = String::with_capacity(PROBE_BAR_WIDTH + 2);
+    bar.push('[');
+    for i in 0..PROBE_BAR_WIDTH {
+        bar.push(if i >= pos && i < pos + PROBE_BAND {
+            '='
+        } else {
+            ' '
+        });
+    }
+    bar.push(']');
+    bar
 }
 
-fn print_probe_bar(done: usize, total: usize) {
-    let body = probe_progress(done, total, ascii_bar());
+fn probe_progress(done: usize, total: usize, frame: usize) -> String {
+    format!(
+        "  source ip  {}  {:>3}/{}",
+        probe_bar_frame(frame),
+        done,
+        total
+    )
+}
+
+fn print_probe_bar(done: usize, total: usize, frame: usize) {
+    let body = probe_progress(done, total, frame);
     if ascii_bar() {
         crate::err_out(&format!("\r{:<86}", body));
     } else {
@@ -271,25 +295,39 @@ fn rank_ips(host: &str, url: &str, show: bool) -> Vec<IpAddr> {
     drop(tx);
 
     let total = cands.len();
+    let mut frame = 0usize;
     if show {
-        print_probe_bar(0, total);
+        print_probe_bar(0, total, frame);
     }
     let mut scored: Vec<(IpAddr, f64)> = Vec::new();
     let mut unreachable: Vec<IpAddr> = Vec::new();
     let mut probed = 0usize;
     while probed < total {
-        match rx.recv() {
-            Ok((ip, score)) => {
-                match score {
-                    Some(s) => scored.push((ip, s)),
-                    None => unreachable.push(ip),
+        let next = if show {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(item) => Some(item),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    frame = frame.wrapping_add(1);
+                    print_probe_bar(probed, total, frame);
+                    continue;
                 }
-                probed += 1;
-                if show {
-                    print_probe_bar(probed, total);
-                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
             }
-            Err(_) => break,
+        } else {
+            rx.recv().ok()
+        };
+        let (ip, score) = match next {
+            Some(item) => item,
+            None => break,
+        };
+        match score {
+            Some(s) => scored.push((ip, s)),
+            None => unreachable.push(ip),
+        }
+        probed += 1;
+        if show {
+            frame = frame.wrapping_add(1);
+            print_probe_bar(probed, total, frame);
         }
     }
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -1263,13 +1301,22 @@ mod tests {
     }
 
     #[test]
-    fn probe_progress_shows_a_real_bar() {
-        let partial = probe_progress(1, 5, true);
-        assert!(partial.contains("########--------------------------------"));
-        assert!(partial.contains("1/5"));
-        let full = probe_progress(5, 5, true);
-        assert!(full.contains(&"#".repeat(40)));
-        assert!(full.contains("5/5"));
+    fn probe_progress_scrolls_equals_inside_brackets() {
+        let first = probe_progress(1, 5, 0);
+        let second = probe_progress(1, 5, 1);
+        assert!(first.contains("[==="));
+        assert!(second.contains("[ ==="));
+        assert_ne!(first, second);
+        assert!(first.contains("  1/5"));
+        assert!(!first.contains('#'));
+        for frame in 0..100 {
+            let bar = probe_bar_frame(frame);
+            assert_eq!(bar.chars().count(), PROBE_BAR_WIDTH + 2);
+            assert_eq!(bar.matches('=').count(), PROBE_BAND);
+            assert!(bar.starts_with('['));
+            assert!(bar.ends_with(']'));
+        }
+        assert!(probe_progress(5, 5, 0).contains("  5/5"));
     }
 
     #[test]
