@@ -11,9 +11,71 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 
 const MIRRORS: &[&str] = &["https://gh-proxy.com/", "https://ghfast.top/"];
 
-const MIN_SEGMENT: u64 = 128 * 1024;
-
 const CDN_SUFFIX: &str = "githubusercontent.com";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetKind {
+    Archive,
+    Installer,
+    DiskImage,
+    Binary,
+    Generic,
+}
+
+impl AssetKind {
+    fn from_name(name: &str) -> AssetKind {
+        let lower = name.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        const ARCHIVE: &[&str] = &[
+            ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+            ".tar.zst", ".tzst", ".7z", ".rar", ".gz", ".bz2", ".xz", ".zst", ".lz4",
+            ".whl", ".jar", ".war", ".nupkg", ".vsix",
+        ];
+        const INSTALLER: &[&str] = &[
+            ".msi", ".msix", ".deb", ".rpm", ".apk", ".pkg", ".appimage", ".run", ".snap",
+        ];
+        const DISK_IMAGE: &[&str] = &[
+            ".iso", ".img", ".raw", ".vhd", ".vhdx", ".vmdk", ".qcow2", ".wim", ".ffu",
+        ];
+        const BINARY: &[&str] = &[".exe", ".bin", ".elf", ".so", ".dll", ".dylib"];
+
+        if ARCHIVE.iter().any(|suffix| base.ends_with(suffix)) {
+            AssetKind::Archive
+        } else if INSTALLER.iter().any(|suffix| base.ends_with(suffix)) {
+            AssetKind::Installer
+        } else if DISK_IMAGE.iter().any(|suffix| base.ends_with(suffix)) {
+            AssetKind::DiskImage
+        } else if BINARY.iter().any(|suffix| base.ends_with(suffix))
+            || !base.contains('.')
+        {
+            AssetKind::Binary
+        } else {
+            AssetKind::Generic
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            AssetKind::Archive => "archive",
+            AssetKind::Installer => "installer",
+            AssetKind::DiskImage => "disk-image",
+            AssetKind::Binary => "binary",
+            AssetKind::Generic => "generic",
+        }
+    }
+
+    // Small enough to keep short files parallel, large enough to avoid a flood
+    // of tiny range requests. The profile depends on the kind of payload.
+    fn min_segment(self) -> u64 {
+        match self {
+            AssetKind::Archive => 64 * 1024,
+            AssetKind::Installer => 128 * 1024,
+            AssetKind::DiskImage => 256 * 1024,
+            AssetKind::Binary => 128 * 1024,
+            AssetKind::Generic => 64 * 1024,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Jobs {
@@ -340,13 +402,13 @@ fn probe(url: &str) -> Result<Target, String> {
     Err(last)
 }
 
-fn split(total: u64, jobs: u64) -> Vec<(u64, u64)> {
+fn split(total: u64, jobs: u64, kind: AssetKind) -> Vec<(u64, u64)> {
     if total == 0 {
         return Vec::new();
     }
-    let by_size = (total / MIN_SEGMENT).max(1);
-    let n = by_size.max(1).min(jobs.max(1));
-    let chunk = (total + n - 1) / n;
+    let by_size = total.div_ceil(kind.min_segment()).max(1);
+    let n = by_size.min(jobs.max(1));
+    let chunk = total.div_ceil(n);
     let mut out = Vec::new();
     let mut start = 0u64;
     while start < total {
@@ -642,8 +704,10 @@ pub fn install(
         }
     };
 
+    let job_count = jobs.resolve(target.total);
+    let kind = AssetKind::from_name(&target.name);
     let segments = if target.ranged {
-        split(target.total, jobs.resolve(target.total))
+        split(target.total, job_count, kind)
     } else {
         vec![(0u64, target.total - 1)]
     };
@@ -657,7 +721,18 @@ pub fn install(
             target.name,
             human(target.total),
             segments.len(),
-            if target.ranged { "ranged" } else { "single-stream" }
+            if target.ranged {
+                match jobs {
+                    Jobs::Auto => format!(
+                        "ranged  auto: {} conn, {}",
+                        job_count,
+                        kind.label()
+                    ),
+                    Jobs::Fixed(_) => format!("ranged  {}", kind.label()),
+                }
+            } else {
+                "single-stream".to_string()
+            }
         );
     }
 
@@ -826,5 +901,54 @@ mod tests {
         assert_eq!(auto_jobs(64 * MIB), 24);
         assert_eq!(auto_jobs(256 * MIB - 1), 24);
         assert_eq!(auto_jobs(256 * MIB), 32);
+    }
+
+    #[test]
+    fn detects_asset_kind_from_file_name() {
+        assert_eq!(AssetKind::from_name("tool.tar.gz"), AssetKind::Archive);
+        assert_eq!(AssetKind::from_name("TOOL.ZIP"), AssetKind::Archive);
+        assert_eq!(AssetKind::from_name("tool-setup.msi"), AssetKind::Installer);
+        assert_eq!(AssetKind::from_name("tool.AppImage"), AssetKind::Installer);
+        assert_eq!(AssetKind::from_name("system.iso"), AssetKind::DiskImage);
+        assert_eq!(AssetKind::from_name("tool.exe"), AssetKind::Binary);
+        assert_eq!(AssetKind::from_name("ghfetch"), AssetKind::Binary);
+        assert_eq!(AssetKind::from_name("notes.txt"), AssetKind::Generic);
+    }
+
+    #[test]
+    fn split_uses_size_kind_and_job_cap() {
+        let archive = split(2 * 1024 * 1024, 16, AssetKind::Archive);
+        assert_eq!(archive.len(), 16);
+        assert!(archive.len() > 4, "segment count must not be capped at four");
+
+        assert_eq!(split(64 * 1024, 16, AssetKind::Archive).len(), 1);
+        assert_eq!(split(256 * 1024, 16, AssetKind::Archive).len(), 4);
+        assert_eq!(split(256 * 1024, 16, AssetKind::Installer).len(), 2);
+        assert_eq!(split(1024 * 1024, 16, AssetKind::DiskImage).len(), 4);
+        assert_eq!(split(2 * 1024 * 1024, 8, AssetKind::Archive).len(), 8);
+        assert_eq!(split(2 * 1024 * 1024, 1, AssetKind::Archive).len(), 1);
+    }
+
+    #[test]
+    fn split_covers_the_whole_file_without_gaps() {
+        for kind in [
+            AssetKind::Archive,
+            AssetKind::Installer,
+            AssetKind::DiskImage,
+            AssetKind::Binary,
+            AssetKind::Generic,
+        ] {
+            for total in [1u64, 65_537, 1_000_003, 9_437_183] {
+                let parts = split(total, 16, kind);
+                assert!(!parts.is_empty());
+                assert_eq!(parts.first().unwrap().0, 0);
+                assert_eq!(parts.last().unwrap().1, total - 1);
+                for pair in parts.windows(2) {
+                    assert_eq!(pair[0].1 + 1, pair[1].0);
+                }
+                let covered: u64 = parts.iter().map(|(s, e)| e - s + 1).sum();
+                assert_eq!(covered, total);
+            }
+        }
     }
 }
